@@ -211,6 +211,7 @@ class RoutedExperts(PluggableLayer):
         return quant_method.__class__.__name__ in (
             "AutoGPTQMoEMethod",
             "CompressedTensorsWNA16MoEMethod",
+            "CompressedTensorsWNA16RDNA3MoEMethod",
             "CompressedTensorsW4A16FlydslMoEMethod",
         )
 
@@ -657,6 +658,7 @@ class RoutedExperts(PluggableLayer):
         # against known CompressionFormat enum values that have this quality
         if quant_method_name in (
             "CompressedTensorsWNA16MoEMethod",
+            "CompressedTensorsWNA16RDNA3MoEMethod",
             "CompressedTensorsWNA16RDNA3MoEMethod",
             "CompressedTensorsW4A16FlydslMoEMethod",
         ):

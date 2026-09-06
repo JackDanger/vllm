@@ -11,6 +11,7 @@ def main():
         gpu_memory_utilization=0.965,
         enforce_eager=True,
         limit_mm_per_prompt={"image": 0, "video": 0},
+        max_num_seqs=16,
         trust_remote_code=True,
     )
     print("LOAD_OK secs", round(time.time()-t0), flush=True)

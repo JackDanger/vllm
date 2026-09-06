@@ -31,13 +31,17 @@
   #define __HIP__RDNA3__
 #endif
 
+#if defined(__HIPCC__) && defined(__gfx906__)
+  #define __HIP__GFX906__
+#endif
+
 namespace vllm {
 namespace moe_gptq_rdna3 {
 
 #define BLOCK_KN_SIZE 256
 #define THREADS_X 256
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA3__) || defined(__HIP__GFX906__) || !defined(__HIP_DEVICE_COMPILE__)
 
 using gptq_rdna3::bf162_t;
 using gptq_rdna3::bf16_t;
@@ -80,6 +84,22 @@ __forceinline__ __device__ float dot22_8_f(float (&dq)[8],
     result = __fmaf_rn(dq[2 * i + 1], a_y, result);
   }
   return result;
+}
+
+typedef short __attribute__((ext_vector_type(2))) _bf16x2_compat_t;
+__forceinline__ __device__ float fdot2_bf16_compat(_bf16x2_compat_t a,
+                                                   _bf16x2_compat_t b,
+                                                   float acc, bool clamp) {
+#if defined(__HIP__GFX906__)
+  // gfx906 lacks V_DOT2_F32_BF16; convert bf16->fp16 and use V_DOT2_F32_F16.
+  (void)clamp;
+  union { _bf16x2_compat_t v; __hip_bfloat16 h[2]; } ua, ub; ua.v = a; ub.v = b;
+  half2 af = __floats2half2_rn(__bfloat162float(ua.h[0]), __bfloat162float(ua.h[1]));
+  half2 bf = __floats2half2_rn(__bfloat162float(ub.h[0]), __bfloat162float(ub.h[1]));
+  return __builtin_amdgcn_fdot2(af, bf, acc, false);
+#else
+  return fdot2_bf16_compat(a, b, acc, clamp);
+#endif
 }
 
 __forceinline__ __device__ void atomic_add_pk4_f16(half* addr, half2 v01,
@@ -342,7 +362,7 @@ __global__ void moe_gemm_q4_kernel_rdna3(
         float sum_a = 0.0f;
   #pragma unroll
         for (int b = 0; b < 4; ++b) {
-          sum_a = __builtin_amdgcn_fdot2_f32_bf16(
+          sum_a = fdot2_bf16_compat(
               *((bf16x2_t*)(&a_pack.f[b])), *((const bf16x2_t*)&BF16_ONES),
               sum_a, /*clamp=*/false);
         }
@@ -359,7 +379,7 @@ __global__ void moe_gemm_q4_kernel_rdna3(
           float partial = 0.0f;
   #pragma unroll
           for (int b = 0; b < 4; ++b) {
-            partial = __builtin_amdgcn_fdot2_f32_bf16(
+            partial = fdot2_bf16_compat(
                 *((bf16x2_t*)(&a_pack.f[b])), *((bf16x2_t*)(&q_pack.f[b])),
                 partial, /*clamp=*/false);
           }
@@ -398,7 +418,7 @@ __global__ void moe_gemm_q4_kernel_rdna3(
           float s = 0.0f;
   #pragma unroll
           for (int b = 0; b < 4; ++b) {
-            s = __builtin_amdgcn_fdot2_f32_bf16(*((bf16x2_t*)(&a_pack[m].f[b])),
+            s = fdot2_bf16_compat(*((bf16x2_t*)(&a_pack[m].f[b])),
                                                 *((const bf16x2_t*)&BF16_ONES),
                                                 s, /*clamp=*/false);
           }
@@ -419,7 +439,7 @@ __global__ void moe_gemm_q4_kernel_rdna3(
             float partial = 0.0f;
   #pragma unroll
             for (int b = 0; b < 4; ++b) {
-              partial = __builtin_amdgcn_fdot2_f32_bf16(
+              partial = fdot2_bf16_compat(
                   *((bf16x2_t*)(&a_pack[m].f[b])), *((bf16x2_t*)(&q_pack.f[b])),
                   partial, /*clamp=*/false);
             }

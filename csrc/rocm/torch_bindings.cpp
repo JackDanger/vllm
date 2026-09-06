@@ -64,6 +64,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor b_scales, Tensor b_g_idx, bool use_v2_format) -> Tensor");
   rocm_ops.impl("gptq_gemm_rdna3_wmma", torch::kCUDA, &gptq_gemm_rdna3_wmma);
 
+#endif  // VLLM_ROCM_GFX1100 (WMMA/dense RDNA3 only)
+
+#if defined(VLLM_ROCM_GFX1100) || defined(VLLM_ROCM_GFX906)
+  // Fused int4-W4A16 MoE GEMM (fdot2) - RDNA3 wave32 + gfx906 wave64
   rocm_ops.def(
       "moe_gptq_gemm_rdna3(Tensor a, Tensor! c, Tensor b_q_weight, "
       "Tensor b_scales, Tensor b_qzeros, Tensor topk_weights, "
