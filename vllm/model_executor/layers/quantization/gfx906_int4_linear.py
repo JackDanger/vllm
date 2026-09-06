@@ -15,6 +15,8 @@ def _quantizable(input_size_per_partition: int, output_size_per_partition: int) 
         input_size_per_partition % GROUP == 0
         and input_size_per_partition % 8 == 0
         and output_size_per_partition % 8 == 0
+        and input_size_per_partition >= 512
+        and output_size_per_partition >= 512
     )
 
 
