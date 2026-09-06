@@ -6,7 +6,7 @@ exec python -m vllm.entrypoints.openai.api_server \
   --served-model-name local \
   --tensor-parallel-size 4 \
   --dtype float16 \
-  --max-model-len 4096 \
+  --max-model-len 16384 \
   --max-num-batched-tokens 2048 \
   --max-num-seqs 16 \
   --gpu-memory-utilization 0.965 \
