@@ -168,6 +168,14 @@ def _convert_awq_to_standard_format(
     setattr(layer, w_zp_name, new_zp_param)
 
 
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx906
+else:
+
+    def on_gfx906() -> bool:
+        return False
+
+
 class AutoAWQConfig(QuantizationConfig):
     """Config class for AutoAWQ quantization.
 
@@ -224,11 +232,13 @@ class AutoAWQConfig(QuantizationConfig):
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        if on_gfx906():
+            return [torch.half, torch.float32]
         return [torch.half, torch.bfloat16]
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 75
+        return 60 if on_gfx906() else 75
 
     @classmethod
     def get_config_filenames(cls) -> list[str]:
