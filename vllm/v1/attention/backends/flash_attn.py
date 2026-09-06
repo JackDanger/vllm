@@ -44,7 +44,7 @@ from vllm.v1.attention.ops.dcp import (
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.worker.workspace import current_workspace_manager
 
-if is_flash_attn_varlen_func_available():
+if is_flash_attn_varlen_func_available() or current_platform.is_rocm():
     from vllm.v1.attention.backends.fa_utils import (
         flash_attn_supports_sinks,
         flash_attn_varlen_func,

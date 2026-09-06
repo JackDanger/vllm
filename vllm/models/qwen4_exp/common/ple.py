@@ -98,3 +98,106 @@ class PLEVocabParallelEmbedding(VocabParallelEmbedding):
             tp_start=self.shard_indices.org_vocab_start_index,
             tp_end=self.shard_indices.org_vocab_end_index,
         )
+# ---- appended: int4 embedding quant-method for the PLE n-gram table ----
+import os as _os
+import torch as _torch
+from torch.nn import Parameter as _Parameter
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase as _QMB
+from vllm.model_executor.utils import set_weight_attrs as _swa
+
+_PLE_INT4_GROUP = 32
+
+def ngram_int4_enabled() -> bool:
+    return _os.environ.get("VLLM_QWEN4_NGRAM_INT4", "0") == "1"
+
+def _quantize_rows_int4(rows):
+    # rows: [n, dim] float -> (packed uint8 [n, dim//2], scales fp16 [n, dim//G])
+    n, dim = rows.shape
+    g = _PLE_INT4_GROUP
+    xg = rows.reshape(n, dim // g, g)
+    scale = (xg.abs().amax(-1, keepdim=True) / 7.0).clamp_min(1e-8)
+    q = _torch.clamp((xg / scale).round(), -8, 7).reshape(n, dim).to(_torch.int16)
+    qn = (q + 8).to(_torch.uint8)  # 0..15
+    packed = (qn[:, 0::2] | (qn[:, 1::2] << 4)).contiguous()
+    return packed, scale.reshape(n, dim // g).to(_torch.float16)
+
+
+class Int4PLEEmbeddingMethod(_QMB):
+    """int4 (group-32, symmetric) storage + dequant-gather for the PLE n-gram table."""
+
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
+                       input_size, output_size, params_dtype, **extra):
+        dim = input_size_per_partition
+        vocab = sum(output_partition_sizes)
+        assert dim % _PLE_INT4_GROUP == 0 and dim % 2 == 0
+        layer._ple_dim = dim
+        layer._ple_compute_dtype = params_dtype
+        qweight = _Parameter(_torch.empty(vocab, dim // 2, dtype=_torch.uint8), requires_grad=False)
+        scales = _Parameter(_torch.empty(vocab, dim // _PLE_INT4_GROUP, dtype=_torch.float16), requires_grad=False)
+        _swa(qweight, {"input_dim": 1, "output_dim": 0, **extra})
+        _swa(scales, {"input_dim": 1, "output_dim": 0, **extra})
+        layer.register_parameter("qweight", qweight)
+        layer.register_parameter("scales", scales)
+
+    def embedding(self, layer, input_):
+        idx = input_.long()
+        orig_shape = tuple(idx.shape)
+        idx = idx.reshape(-1)
+        packed = layer.qweight[idx].to(_torch.int16)          # [N, dim//2]
+        lo = (packed & 0xF) - 8
+        hi = ((packed >> 4) & 0xF) - 8
+        n = idx.shape[0]
+        dim = layer._ple_dim
+        q = _torch.empty(n, dim, dtype=_torch.float32, device=packed.device)
+        q[:, 0::2] = lo.float()
+        q[:, 1::2] = hi.float()
+        sc = layer.scales[idx].float().repeat_interleave(_PLE_INT4_GROUP, dim=1)  # [N, dim]
+        out = (q * sc).to(layer._ple_compute_dtype)
+        return out.reshape(*orig_shape, dim)
+
+    def apply(self, layer, x, bias=None):
+        raise NotImplementedError("Int4PLEEmbeddingMethod is embedding-only")
+
+
+def load_ple_shard_int4(embedding, loaded_weight, checkpoint_start):
+    """Quantize one BF16 PLE checkpoint shard to int4 and copy into qweight/scales."""
+    tp_start = embedding.shard_indices.org_vocab_start_index
+    tp_end = embedding.shard_indices.org_vocab_end_index
+    overlap = compute_ple_shard_overlap(
+        checkpoint_start=checkpoint_start,
+        checkpoint_rows=loaded_weight.shape[0],
+        tp_start=tp_start,
+        tp_end=tp_end,
+    )
+    if overlap is None:
+        return 0
+    src = loaded_weight.narrow(0, overlap.source_start, overlap.row_count).float()
+    packed, scales = _quantize_rows_int4(src)
+    q = embedding.qweight.narrow(0, overlap.destination_start, overlap.row_count)
+    s = embedding.scales.narrow(0, overlap.destination_start, overlap.row_count)
+    with _torch.no_grad():
+        q.copy_(packed.to(q.device))
+        s.copy_(scales.to(s.device))
+    return overlap.row_count
+
+
+def load_ple_shard_int4(embedding, loaded_weight, checkpoint_start):
+    """Quantize one BF16 PLE checkpoint shard to int4 and copy into qweight/scales."""
+    tp_start = embedding.shard_indices.org_vocab_start_index
+    tp_end = embedding.shard_indices.org_vocab_end_index
+    overlap = compute_ple_shard_overlap(
+        checkpoint_start=checkpoint_start,
+        checkpoint_rows=loaded_weight.shape[0],
+        tp_start=tp_start,
+        tp_end=tp_end,
+    )
+    if overlap is None:
+        return 0
+    src = loaded_weight.narrow(0, overlap.source_start, overlap.row_count).float()
+    packed, scales = _quantize_rows_int4(src)
+    q = embedding.qweight.narrow(0, overlap.destination_start, overlap.row_count)
+    s = embedding.scales.narrow(0, overlap.destination_start, overlap.row_count)
+    with _torch.no_grad():
+        q.copy_(packed.to(q.device))
+        s.copy_(scales.to(s.device))
+    return overlap.row_count

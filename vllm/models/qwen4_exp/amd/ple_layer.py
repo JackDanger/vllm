@@ -30,7 +30,12 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from ..common.ple import PLEVocabParallelEmbedding
+from ..common.ple import (
+    PLEVocabParallelEmbedding,
+    Int4PLEEmbeddingMethod,
+    ngram_int4_enabled,
+    load_ple_shard_int4,
+)
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -229,6 +234,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             self.head_dim,
             padding_size=divisor,
             prefix=f"{prefix}.ngram_embedding",
+            quant_method=Int4PLEEmbeddingMethod() if ngram_int4_enabled() else None,
         )
         self.register_buffer(
             "positions_buffer",
@@ -408,12 +414,18 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"expected {expected_shape}, got "
                         f"{tuple(loaded_weight.shape)}"
                     )
-                embedding.weight.weight_loader(
-                    embedding.weight,
-                    loaded_weight,
-                    checkpoint_start=checkpoint_start,
-                )
-                loaded.add("ngram_embedding.weight")
+                if ngram_int4_enabled():
+                    load_ple_shard_int4(
+                        embedding, loaded_weight, checkpoint_start
+                    )
+                    loaded.add("ngram_embedding.qweight")
+                else:
+                    embedding.weight.weight_loader(
+                        embedding.weight,
+                        loaded_weight,
+                        checkpoint_start=checkpoint_start,
+                    )
+                    loaded.add("ngram_embedding.weight")
                 continue
             regular_weights.append((name, loaded_weight))
 
