@@ -164,6 +164,16 @@ class CompressedTensorsConfig(QuantizationConfig):
 
             # choose quantization method
             quant_method: LinearMethodBase = UnquantizedLinearMethod()
+            try:
+                from vllm.platforms.rocm import on_gfx906 as _on906
+                from vllm.model_executor.layers.quantization.gfx906_int4_linear import (
+                    gfx906_int4_linear_enabled as _i4en,
+                    GPTQInt4OnLoadLinearMethod as _I4,
+                )
+                if _on906() and _i4en():
+                    quant_method = _I4()
+            except Exception:
+                pass
             if quant_scheme is not None:
                 layer.scheme = quant_scheme
                 quant_method = CompressedTensorsLinearMethod(self)
