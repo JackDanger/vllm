@@ -380,6 +380,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             output,
             token_to_req=side_metadata.token_to_req,
         )
+        from . import qsa_debug
+
+        if qsa_debug.enabled():
+            qsa_debug.report_qsa(
+                self.layer_name,
+                hidden_states,
+                output,
+                selected,
+                main_metadata.query_start_loc,
+                main_metadata.seq_lens,
+            )
 
     def forward(
         self,

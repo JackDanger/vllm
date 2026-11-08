@@ -222,7 +222,13 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
 
-    o = q.new_empty(NK, *v.shape)
+    # The readout `b_o = state @ q` is computed in fp32 and can legitimately
+    # exceed fp16's 65504 ceiling, because the GDN recurrent state is an
+    # unnormalized accumulator that grows over long context. Keeping `o` in fp32
+    # preserves that magnitude for RMSNormGated (which normalizes it back to
+    # O(1)); storing it in the model dtype here would overflow to inf and, after
+    # rms_norm, produce NaN -- the single-repeated-token collapse.
+    o = q.new_empty(NK, *v.shape, dtype=torch.float32)
     if inplace_final_state:
         final_state = initial_state
     else:

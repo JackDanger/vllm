@@ -8,6 +8,8 @@ majority of storage I/O for MoE models (experts typically account for
 ~85-90 % of total weight bytes).
 """
 
+from collections.abc import Callable
+
 import regex as re
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
@@ -61,12 +63,26 @@ def compute_local_expert_ids(
         raise ValueError(f"Unknown expert placement strategy: {placement}")
 
 
+_EXTRA_SKIP_PREDICATES: list[Callable[[str], bool]] = []
+
+
+def register_weight_skip(predicate: Callable[[str], bool]) -> None:
+    """Skip every checkpoint tensor *predicate* accepts before it is read.
+
+    A model registers one when it loads those tensors from another source."""
+    if predicate not in _EXTRA_SKIP_PREDICATES:
+        _EXTRA_SKIP_PREDICATES.append(predicate)
+
+
 def should_skip_weight(
     weight_name: str,
     local_expert_ids: set[int] | None,
 ) -> bool:
     """Return ``True`` if *weight_name* is an expert weight that does not
-    belong to the local rank and should be skipped during loading."""
+    belong to the local rank, or a registered predicate claims it, and it
+    should be skipped during loading."""
+    if any(predicate(weight_name) for predicate in _EXTRA_SKIP_PREDICATES):
+        return True
     if local_expert_ids is None:
         return False
     eid = parse_expert_id(weight_name)

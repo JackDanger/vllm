@@ -30,11 +30,16 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+from vllm.model_executor.model_loader.ep_weight_filter import register_weight_skip
+
 from ..common.ple import (
-    PLEVocabParallelEmbedding,
     Int4PLEEmbeddingMethod,
-    ngram_int4_enabled,
+    PLEVocabParallelEmbedding,
+    is_ngram_shard_weight,
+    load_ple_prequantized_int4,
     load_ple_shard_int4,
+    ngram_int4_enabled,
+    ngram_int4_prequant_dir,
 )
 
 
@@ -236,6 +241,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             prefix=f"{prefix}.ngram_embedding",
             quant_method=Int4PLEEmbeddingMethod() if ngram_int4_enabled() else None,
         )
+        self.ngram_int4_dir = ngram_int4_prequant_dir()
+        if self.ngram_int4_dir is not None:
+            register_weight_skip(is_ngram_shard_weight)
         self.register_buffer(
             "positions_buffer",
             torch.arange(max_total_tokens, dtype=torch.int64),
@@ -398,15 +406,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"PLE embedding shard index {shard_index} exceeds "
                         f"split_ngram_parts={self.split_ngram_parts}"
                     )
+                if self.ngram_int4_dir is not None:
+                    continue
                 embedding = self.ngram_embedding
-                shard_size = (
-                    embedding.org_vocab_size + self.split_ngram_parts - 1
-                ) // self.split_ngram_parts
-                checkpoint_start = shard_index * shard_size
-                expected_rows = max(
-                    0,
-                    min(shard_size, embedding.org_vocab_size - checkpoint_start),
-                )
+                checkpoint_start, expected_rows = self._shard_bounds(shard_index)
                 expected_shape = (expected_rows, embedding.embedding_dim)
                 if tuple(loaded_weight.shape) != expected_shape:
                     raise ValueError(
@@ -418,7 +421,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     load_ple_shard_int4(
                         embedding, loaded_weight, checkpoint_start
                     )
-                    loaded.add("ngram_embedding.qweight")
+                    loaded.update(("ngram_embedding.qweight", "ngram_embedding.scales"))
                 else:
                     embedding.weight.weight_loader(
                         embedding.weight,
@@ -429,9 +432,38 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 continue
             regular_weights.append((name, loaded_weight))
 
+        if self.ngram_int4_dir is not None:
+            self._load_prequantized_ngram()
+            loaded.update(("ngram_embedding.qweight", "ngram_embedding.scales"))
         if regular_weights:
             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
         return loaded
+
+    def _shard_bounds(self, shard_index: int) -> tuple[int, int]:
+        """Return a checkpoint shard's first vocabulary row and its row count."""
+
+        vocab_size = self.ngram_embedding.org_vocab_size
+        shard_size = (vocab_size + self.split_ngram_parts - 1) // self.split_ngram_parts
+        checkpoint_start = shard_index * shard_size
+        return checkpoint_start, max(0, min(shard_size, vocab_size - checkpoint_start))
+
+    def _load_prequantized_ngram(self) -> None:
+        embedding = self.ngram_embedding
+        loaded_rows = load_ple_prequantized_int4(
+            embedding,
+            self.ngram_int4_dir,
+            (
+                (shard_index, *self._shard_bounds(shard_index))
+                for shard_index in range(self.split_ngram_parts)
+            ),
+        )
+        tp_start = embedding.shard_indices.org_vocab_start_index
+        tp_end = min(embedding.shard_indices.org_vocab_end_index, embedding.org_vocab_size)
+        if loaded_rows != max(0, tp_end - tp_start):
+            raise RuntimeError(
+                f"pre-quantized n-gram load covered {loaded_rows} rows of this rank's "
+                f"{max(0, tp_end - tp_start)}"
+            )
 
 
 class Qwen4ExpPLELayer(nn.Module, MambaBase):

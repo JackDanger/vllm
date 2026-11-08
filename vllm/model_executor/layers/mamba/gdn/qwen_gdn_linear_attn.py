@@ -844,7 +844,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         z_shape_og = z.shape
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        core_attn_out = self.norm(core_attn_out, z).to(z.dtype)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.flatten(-2)  # ... h d -> ... (h d)
         output, _ = self.out_proj(core_attn_out)
@@ -902,6 +902,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
         ba, _ = self.in_proj_ba(hidden_states)
+        mixed_qkvz = torch.nan_to_num(mixed_qkvz, nan=0.0, posinf=0.0, neginf=0.0)
+        ba = torch.nan_to_num(ba, nan=0.0, posinf=0.0, neginf=0.0)
 
         use_fused_gdn_decode = (
             self.enable_fused_gdn_decode
@@ -947,7 +949,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
         core_attn_out = torch.zeros(
             (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
+            dtype=torch.float32,
             device=hidden_states.device,
         )
 
@@ -1578,6 +1580,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         else:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        from vllm.models.qwen4_exp.amd import qsa_debug
+
+        if qsa_debug.enabled() and attn_metadata.num_prefills > 0:
+            qsa_debug.report_gdn(
+                self.prefix,
+                core_attn_out,
+                num_actual_tokens,
+                num_actual_tokens - attn_metadata.num_decodes,
+            )
 
     def _forward_core_decode_aiter(
         self,

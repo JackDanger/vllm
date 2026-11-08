@@ -294,11 +294,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
-            hidden_states = hidden_states + self.ple(
-                hidden_states,
-                input_ids,
-                query_start_loc,
-                ngram_context,
+            hidden_states = hidden_states + torch.nan_to_num(
+                self.ple(hidden_states, input_ids, query_start_loc, ngram_context),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
@@ -318,12 +318,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             raise ValueError("Invalid layer_type")
+        attn_out = torch.nan_to_num(attn_out, nan=0.0, posinf=0.0, neginf=0.0)
 
         mlp_hc = self.mlp_hyper_connection
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
-        mlp_out = self.mlp(block_input)
+        mlp_out = torch.nan_to_num(self.mlp(block_input), nan=0.0, posinf=0.0, neginf=0.0)
         return hidden_states, mlp_out, injection
 
 

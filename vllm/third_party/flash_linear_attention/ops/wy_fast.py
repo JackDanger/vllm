@@ -89,7 +89,9 @@ def recompute_w_u_fwd_kernel(
             (1, 0),
         )
         b_v = tl.load(p_v, boundary_check=(0, 1))
-        b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
+        # fp32: A (WY inverse) can be large for near-singular chunks; a
+        # fp16 A@vb would overflow to inf -> NaN in the state materialization.
+        b_vb = (b_v * b_beta[:, None]).to(tl.float32)
         b_u = tl.dot(b_A, b_vb, allow_tf32=False)
         tl.store(p_u, b_u.to(p_u.dtype.element_ty), boundary_check=(0, 1))
 
@@ -111,7 +113,7 @@ def recompute_w_u_fwd_kernel(
             (1, 0),
         )
         b_k = tl.load(p_k, boundary_check=(0, 1))
-        b_kb = (b_k * b_beta[:, None] * b_g[:, None]).to(b_k.dtype)
+        b_kb = (b_k * b_beta[:, None] * b_g[:, None]).to(tl.float32)
         b_w = tl.dot(b_A, b_kb)
         tl.store(p_w, b_w.to(p_w.dtype.element_ty), boundary_check=(0, 1))
 
@@ -134,8 +136,8 @@ def recompute_w_u_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = 64
     BV = 64
-    u = torch.empty_like(v)
-    w = k.new_empty(B, T, H, K)
+    u = torch.empty_like(v, dtype=torch.float32)
+    w = k.new_empty(B, T, H, K, dtype=torch.float32)
     recompute_w_u_fwd_kernel[(NT, B * H)](
         k=k,
         v=v,

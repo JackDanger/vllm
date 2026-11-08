@@ -47,7 +47,7 @@ def chunk_gated_delta_rule_fwd(
         output_dtype=torch.float32,
     )
     A = solve_tril(
-        A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
+        A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=torch.float32
     )
     w, u = recompute_w_u_fwd(
         k=k,
@@ -131,7 +131,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 "core_attn_out buffer reuse is only supported for inference"
             )
             assert q.dtype == o.dtype, "Incompatible dtype for inplace computation"
-        return o.to(q.dtype), final_state
+        # Preserve the readout's dtype (fp32) instead of downcasting to the input
+        # dtype: the GDN readout can exceed fp16's range because the recurrent
+        # state is an unnormalized accumulator, and casting to fp16 here would
+        # overflow to inf -> NaN after RMSNormGated. The caller normalizes it.
+        return o, final_state
 
 
 @torch.compiler.disable

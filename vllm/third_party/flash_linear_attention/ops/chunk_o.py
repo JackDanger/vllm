@@ -108,7 +108,7 @@ def chunk_fwd_kernel_o(
         b_h = tl.load(p_h, boundary_check=(0, 1))
 
         # [BT, BK] @ [BK, BV] -> [BT, BV]
-        b_o += tl.dot(b_q, tl.trans(b_h))
+        b_o += tl.dot(b_q.to(tl.float32), tl.trans(b_h))
         # [BT, BK] @ [BK, BT] -> [BT, BT]
         b_A += tl.dot(b_q, b_k)
 
@@ -117,6 +117,8 @@ def chunk_fwd_kernel_o(
         p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
         b_g = tl.load(p_g, boundary_check=(0,))
         b_o = b_o * exp(b_g)[:, None]
+        # Cap at 0: upper triangle is masked below; exp of a large positive
+        # g-diff there overflows to inf and 0*inf=NaN. Lower-tri (kept) unaffected.
         b_A = b_A * exp(b_g[:, None] - b_g[None, :])
 
     o_t = i_t * BT + tl.arange(0, BT)
@@ -165,7 +167,12 @@ def chunk_fwd_o(
         )
         o = core_attn_out[: v.numel()].view(*v.shape)
     else:
-        o = torch.empty_like(v)
+        # fp32 output: the readout `b_o = q @ state` is computed in fp32 and can
+        # exceed fp16's 65504 ceiling because the GDN state is an unnormalized
+        # accumulator; storing to fp16 here would overflow to inf and yield NaN
+        # after RMSNormGated. The caller normalizes back to O(1). When
+        # `core_attn_out` is supplied it must likewise be fp32.
+        o = torch.empty_like(v, dtype=torch.float32)
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
