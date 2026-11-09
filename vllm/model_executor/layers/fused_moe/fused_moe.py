@@ -14,6 +14,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
     MoEActivation,
     apply_moe_activation,
 )
@@ -1871,9 +1872,11 @@ def fused_experts_impl(
         activation_enum,
         intermediate_cache2,
         intermediate_cache1.view(-1, N),
-        clamp_limit=gemm1_clamp_limit,
-        alpha=gemm1_alpha if gemm1_alpha is not None else 1.0,
-        beta=gemm1_beta if gemm1_beta is not None else 0.0,
+        activation_config=ApplyMoEActivationConfig(
+            clamp_limit=gemm1_clamp_limit,
+            alpha=gemm1_alpha if gemm1_alpha is not None else 1.0,
+            beta=gemm1_beta if gemm1_beta is not None else 0.0,
+        ),
     )
 
     qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
