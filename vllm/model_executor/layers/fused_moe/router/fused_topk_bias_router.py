@@ -6,6 +6,13 @@ import torch
 
 import vllm._custom_ops as ops
 import vllm.envs as envs
+from vllm.model_executor.layers.fused_moe.router.gfx906_topk_softmax import (
+    topk_softmax as gfx906_topk_softmax,
+)
+from vllm.model_executor.layers.fused_moe.router.gfx906_topk_softmax import (
+    topk_softmax_applies,
+)
+from vllm.platforms.rocm import on_gfx906
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -35,6 +42,16 @@ def vllm_topk_softmax(
     renormalize: bool = False,
     e_score_correction_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
+    is_padding = _get_padding_mask(topk_indices.shape[0])
+    if (
+        e_score_correction_bias is None
+        and is_padding is None
+        and on_gfx906()
+        and topk_softmax_applies(gating_output, topk_indices.size(1))
+    ):
+        return gfx906_topk_softmax(
+            topk_weights, topk_indices, token_expert_indices, gating_output, renormalize
+        )
     ops.topk_softmax(
         topk_weights,
         topk_indices,
@@ -42,7 +59,7 @@ def vllm_topk_softmax(
         gating_output,
         renormalize,
         e_score_correction_bias,
-        is_padding=_get_padding_mask(topk_indices.shape[0]),
+        is_padding=is_padding,
     )
 
     return topk_weights, topk_indices

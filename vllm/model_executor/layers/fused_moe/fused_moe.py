@@ -23,7 +23,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     _get_config_dtype_str,
 )
-from vllm.model_executor.layers.fused_moe.gfx906_moe_int4 import (
+from vllm.model_executor.layers.fused_moe.gfx906_moe_decode import (
     decode_experts,
     decode_experts_apply,
 )

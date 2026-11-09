@@ -9,7 +9,10 @@ tall-K, narrow-N weights, and both beat rocBLAS up to the 64-row decode ceiling.
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 MAX_ROWS = 64
 MAX_BROADCAST_ROWS = 16
@@ -108,6 +111,7 @@ def _launch_shape(n: int, k: int, rows: int) -> tuple[int, int, int]:
 
 
 def skinny_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    logger.info_once("gfx906 fast path: skinny fp16 GEMM for 1-%d rows", MAX_ROWS)
     n, k = weight.shape
     x2 = x.reshape(-1, k)
     if x2.stride(-1) != 1:

@@ -65,10 +65,19 @@ def apply_qsa_rope(
 def apply_qsa_rmsnorm(
     norm: GemmaRMSNorm,
     tensor: torch.Tensor,
+    num_heads: int = 1,
 ) -> torch.Tensor:
-    """Use vLLM's portable RMSNorm implementation on ROCm."""
+    """Gemma RMSNorm of each head of ``tensor`` [tokens, num_heads * head_dim] in one launch.
 
-    return cast(torch.Tensor, norm(tensor))
+    This runs inside the opaque QSA op, where torch.compile cannot fuse GemmaRMSNorm's native path
+    (about eight elementwise kernels per call), and it reads a strided Q slice without a copy.
+    """
+    from .ops.hc import grouped_gemma_rmsnorm
+
+    if tensor.dim() == 2 and tensor.stride(1) == 1 and tensor.dtype in (torch.float16, torch.bfloat16):
+        return grouped_gemma_rmsnorm(tensor, norm.weight, norm.variance_epsilon, num_heads)
+    head_dim = tensor.shape[-1] // num_heads
+    return cast(torch.Tensor, norm(tensor.reshape(-1, head_dim))).reshape(tensor.shape)
 
 
 class QSAIndexer(nn.Module):
@@ -162,11 +171,9 @@ class QSAIndexer(nn.Module):
             ),
             dim=-1,
         )
-        q = q_raw.reshape(-1, self.index_n_heads, self.index_head_dim)
-        q = apply_qsa_rmsnorm(
-            self.q_layernorm,
-            q.reshape(-1, self.index_head_dim),
-        ).reshape_as(q)
+        q = apply_qsa_rmsnorm(self.q_layernorm, q_raw, self.index_n_heads).reshape(
+            -1, self.index_n_heads, self.index_head_dim
+        )
         q = apply_qsa_rope(self.rotary_emb, positions, q)
         return q, token_k.reshape(-1, 1, self.index_head_dim)
 

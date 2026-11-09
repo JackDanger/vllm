@@ -6,7 +6,10 @@ Triton program per token does the softmax and an iterated argmax in registers in
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 MAX_TOKENS = 16
 
@@ -45,6 +48,7 @@ def topk_softmax_applies(gating_output: torch.Tensor, topk: int) -> bool:
 
 
 def topk_softmax(topk_weights, topk_ids, token_expert_indices, gating_output, renormalize):
+    logger.info_once("gfx906 fast path: Triton softmax top-k routing for up to %d tokens", MAX_TOKENS)
     rows, experts = gating_output.shape
     _topk_softmax_kernel[(rows,)](
         gating_output, topk_weights, topk_ids, token_expert_indices, rows, gating_output.stride(0),

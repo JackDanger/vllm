@@ -185,13 +185,92 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
     return out
 
 
+MAX_FUSED_UP_ROWS = 2
+
+
 @triton.jit
-def _zero_non_finite(x):
-    return tl.where((x == x) & (tl.abs(x) < float("inf")), x, 0.0)
+def _hc_up_gate_mix_kernel(lora_ptr, w_ptr, xn_ptr, y_ptr, M, stride_lora, stride_w, stride_xn, stride_y,
+                           K: tl.constexpr, HC_DIM: tl.constexpr, HC: tl.constexpr, ROWS: tl.constexpr,
+                           BLOCK_D: tl.constexpr, BLOCK_K: tl.constexpr):
+    d = tl.program_id(0) * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_mask = d < HC_DIM
+    m = tl.arange(0, ROWS)
+    m_mask = m < M
+    k = tl.arange(0, BLOCK_K)
+    k_mask = k < K
+    x = tl.load(lora_ptr + m[:, None] * stride_lora + k[None, :], mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0).to(tl.float32) / HC
+    x = (x * tl.sigmoid(x)).to(lora_ptr.dtype.element_ty).to(tl.float32)
+    mixed = tl.zeros((BLOCK_D, ROWS), dtype=tl.float32)
+    for stream in tl.static_range(HC):
+        rows = stream * HC_DIM + d
+        w = tl.load(w_ptr + rows[:, None] * stride_w + k[None, :], mask=d_mask[:, None] & k_mask[None, :],
+                    other=0.0).to(tl.float32)
+        gate = tl.sum(w[:, None, :] * x[None, :, :], axis=2).to(lora_ptr.dtype.element_ty).to(tl.float32)
+        xn = tl.load(xn_ptr + m[None, :] * stride_xn + rows[:, None], mask=d_mask[:, None] & m_mask[None, :],
+                     other=0.0).to(tl.float32)
+        mixed += tl.sigmoid(gate) * xn
+    mixed /= HC
+    tl.store(y_ptr + m[None, :] * stride_y + d[:, None], mixed.to(y_ptr.dtype.element_ty),
+             mask=d_mask[:, None] & m_mask[None, :])
+
+
+def _hc_up_gate_mix(lora: torch.Tensor, w_up: torch.Tensor, xn: torch.Tensor, hc_count: int) -> torch.Tensor:
+    """hc_silu, the up projection and hc_gate_mix in one launch when it pays (1-2 rows, fp16 on gfx906).
+
+    Rounds the silu output and the gate to the activation dtype where the separate kernels store
+    them, so the result matches the three-kernel path bit for bit.
+    """
+    from vllm.platforms.rocm import on_gfx906
+
+    m, k = lora.shape
+    if not (on_gfx906() and m <= MAX_FUSED_UP_ROWS and lora.dtype == w_up.dtype == xn.dtype == torch.float16
+            and lora.stride(1) == 1 and w_up.stride(1) == 1 and xn.stride(1) == 1):
+        from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+        gate = rocm_unquantized_gemm_impl(_hc_silu(lora, hc_count), w_up, None)
+        return _hc_gate_mix(xn, gate, hc_count)
+    hc_dim = w_up.size(0) // hc_count
+    out = xn.new_empty(m, hc_dim)
+    _hc_up_gate_mix_kernel[(triton.cdiv(hc_dim, 4),)](
+        lora, w_up, xn, out, m, lora.stride(0), w_up.stride(0), xn.stride(0), out.stride(0),
+        K=k, HC_DIM=hc_dim, HC=hc_count, ROWS=triton.next_power_of_2(m), BLOCK_D=4,
+        BLOCK_K=triton.next_power_of_2(k), num_warps=1)
+    return out
+
+
+def _hc_up_gate_mix_fake(lora: torch.Tensor, w_up: torch.Tensor, xn: torch.Tensor, hc_count: int) -> torch.Tensor:
+    return xn.new_empty((lora.shape[0], w_up.shape[0] // hc_count))
+
+
+_ZEROED: dict[int, torch.Tensor] = {}
+
+
+def _zeroed_counter(device: torch.device) -> torch.Tensor:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _ZEROED:
+        _ZEROED[index] = torch.zeros(1, dtype=torch.int64, device=device)
+    return _ZEROED[index]
+
+
+def non_finite_zeroed(device: torch.device) -> int:
+    """Block-output values the HC combine kernels have zeroed on this device since startup."""
+    return int(_zeroed_counter(device).item())
+
+
+@triton.jit
+def _zero_non_finite(x, zeroed_ptr, count):
+    finite = (x == x) & (tl.abs(x) < float("inf"))
+    if count:
+        bad = tl.sum(tl.reshape((~finite).to(tl.int64), (x.numel,)), axis=0)
+        if bad > 0:
+            tl.atomic_add(zeroed_ptr, bad)
+    return tl.where(finite, x, 0.0)
 
 
 @triton.jit
 def _hc_combine_kernel(
+    zeroed_ptr,
     block_ptr,
     res_ptr,
     inj_ptr,
@@ -222,7 +301,7 @@ def _hc_combine_kernel(
 
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
-    block = _zero_non_finite(block.to(tl.float32))
+    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, True)
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
 
     # Keeping HC as a broadcast dimension is faster here than four separate
@@ -253,6 +332,7 @@ def _hc_combine(
     out = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
     _hc_combine_kernel[(N, triton.cdiv(hc_dim, BLOCK_SIZE))](
+        _zeroed_counter(block_output.device),
         block_output,
         residual,
         injection_logits,
@@ -271,6 +351,7 @@ def _hc_combine(
 
 @triton.jit
 def _hc_combine_norm_kernel(
+    zeroed_ptr,
     block_ptr,
     res_ptr,
     inj_ptr,
@@ -313,7 +394,7 @@ def _hc_combine_norm_kernel(
     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
-    block = _zero_non_finite(block.to(tl.float32))
+    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, stream == 0)
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
     inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
     # Round the materialized combine result before normalization. This matches
@@ -361,6 +442,7 @@ def _hc_combine_norm(
     y = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
     _hc_combine_norm_kernel[(N, hc_count)](
+        _zeroed_counter(block_output.device),
         block_output,
         residual,
         injection_logits,
@@ -431,6 +513,11 @@ direct_register_custom_op(
     fake_impl=_hc_gate_mix_fake,
 )
 direct_register_custom_op(
+    op_name="qwen4_exp_hc_up_gate_mix",
+    op_func=_hc_up_gate_mix,
+    fake_impl=_hc_up_gate_mix_fake,
+)
+direct_register_custom_op(
     op_name="qwen4_exp_hc_combine",
     op_func=_hc_combine,
     fake_impl=_hc_combine_fake,
@@ -454,6 +541,12 @@ def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
 
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
     return torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, hc_count)
+
+
+def hc_up_gate_mix(
+    lora: torch.Tensor, w_up: torch.Tensor, xn: torch.Tensor, hc_count: int
+) -> torch.Tensor:
+    return torch.ops.vllm.qwen4_exp_hc_up_gate_mix(lora, w_up, xn, hc_count)
 
 
 def hc_combine(
@@ -491,4 +584,5 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
+    "hc_up_gate_mix",
 ]

@@ -1,17 +1,22 @@
-"""Decode-sized int4 MoE expert GEMV for gfx906.
+"""Decode-sized MoE expert GEMVs (int4 and fp16 weights) for gfx906.
 
 The generic `fused_moe_kernel_gptq_awq` pads each expert to a 16-row tile and runs `tl.dot`, which
 gfx906 emulates without matrix cores; at decode (1-64 tokens x top-k) a layer takes 2.4-4.6x as
 long as this kernel, which gives every (token, expert) pair its own programs, streams each packed
-row once and applies scale and zero point per group.
+row once and applies scale and zero point per group. The fp16 variant serves unquantized experts
+(the MTP layer's), which the generic `fused_moe_kernel` runs the same padded way.
 """
 
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
+logger = init_logger(__name__)
+
 MAX_PAIRS = 640
+MAX_FP16_PAIRS = 160
 
 
 @triton.jit
@@ -29,6 +34,9 @@ def _moe_int4_gemv_kernel(
     row = pair // TOP_K
     n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     n_mask = n < N
+    if expert < 0:
+        tl.store(y_ptr + pair * stride_ym + n, tl.zeros((BLOCK_N,), dtype=y_ptr.dtype.element_ty), mask=n_mask)
+        return
     GROUPS: tl.constexpr = BLOCK_K // GROUP
     HALF: tl.constexpr = GROUP // 2
     byte = tl.arange(0, BLOCK_K // 2)
@@ -59,6 +67,10 @@ def _moe_int4_gemv_kernel(
     if MUL_WEIGHT:
         acc *= tl.load(tw_ptr + pair).to(tl.float32)
     tl.store(y_ptr + pair * stride_ym + n, acc.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+
+def decode_experts_fp16_apply(num_pairs: int) -> bool:
+    return num_pairs <= MAX_FP16_PAIRS
 
 
 def decode_experts_apply(num_pairs: int, group_size: int, k: int, n: int) -> bool:
@@ -99,6 +111,7 @@ def decode_experts(
     group_size: int,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    logger.info_once("gfx906 fast path: int4 MoE GEMV for up to %d token-expert pairs", MAX_PAIRS)
     m, hidden = hidden_states.shape
     top_k = topk_ids.size(1)
     gate_up = w1.size(1)
@@ -112,6 +125,69 @@ def decode_experts(
     cache3 = torch.empty(m, top_k, hidden, dtype=hidden_states.dtype, device=hidden_states.device)
     _launch(cache2, w2, w2_scale, w2_zp, ids,
             None if apply_router_weight_on_input else weights, 1, group_size, cache3.view(m * top_k, hidden))
+    if out is None:
+        out = torch.empty_like(hidden_states)
+    ops.moe_sum(cache3, out)
+    return out
+
+
+@triton.jit
+def _moe_fp16_gemv_kernel(
+    x_ptr, w_ptr, ids_ptr, tw_ptr, y_ptr, N, K, stride_xm, stride_we, stride_wn, stride_ym,
+    TOP_K: tl.constexpr, MUL_WEIGHT: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    pair = tl.program_id(0)
+    expert = tl.load(ids_ptr + pair).to(tl.int64)
+    n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n < N
+    if expert < 0:
+        tl.store(y_ptr + pair * stride_ym + n, tl.zeros((BLOCK_N,), dtype=y_ptr.dtype.element_ty), mask=n_mask)
+        return
+    row = pair // TOP_K
+    w_row = w_ptr + expert * stride_we + n.to(tl.int64)[:, None] * stride_wn
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + tl.arange(0, BLOCK_K)
+        k_mask = k < K
+        w = tl.load(w_row + k[None, :], mask=n_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + row * stride_xm + k, mask=k_mask, other=0.0).to(tl.float32)
+        acc += tl.sum(w * x[None, :], axis=1)
+    if MUL_WEIGHT:
+        acc *= tl.load(tw_ptr + pair).to(tl.float32)
+    tl.store(y_ptr + pair * stride_ym + n, acc.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+
+def _launch_fp16(x, w, topk_ids, topk_weights, top_k, out):
+    pairs = topk_ids.numel()
+    n, k = w.size(1), x.size(1)
+    block_n, block_k = (8, 512) if k >= 1024 else (32, triton.next_power_of_2(k))
+    tw = topk_weights if topk_weights is not None else x
+    _moe_fp16_gemv_kernel[(pairs, triton.cdiv(n, block_n))](
+        x, w, topk_ids, tw, out, n, k, x.stride(0), w.stride(0), w.stride(1), out.stride(0),
+        TOP_K=top_k, MUL_WEIGHT=topk_weights is not None, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=1,
+    )
+
+
+def decode_experts_fp16(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    logger.info_once("gfx906 fast path: fp16 MoE GEMV for up to %d token-expert pairs", MAX_FP16_PAIRS)
+    m, hidden = hidden_states.shape
+    top_k = topk_ids.size(1)
+    gate_up = w1.size(1)
+    ids = topk_ids.reshape(-1).contiguous()
+    weights = topk_weights.reshape(-1).contiguous()
+    cache1 = torch.empty(m * top_k, gate_up, dtype=hidden_states.dtype, device=hidden_states.device)
+    _launch_fp16(hidden_states, w1, ids, None, top_k, cache1)
+    cache2 = torch.empty(m * top_k, gate_up // 2, dtype=hidden_states.dtype, device=hidden_states.device)
+    torch.ops._C.silu_and_mul(cache2, cache1)
+    cache3 = torch.empty(m, top_k, hidden, dtype=hidden_states.dtype, device=hidden_states.device)
+    _launch_fp16(cache2, w2, ids, weights, 1, cache3.view(m * top_k, hidden))
     if out is None:
         out = torch.empty_like(hidden_states)
     ops.moe_sum(cache3, out)

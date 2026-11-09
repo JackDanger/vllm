@@ -5,9 +5,11 @@
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.model_executor.layers.fused_moe.gfx906_moe_int4 import (
+from vllm.model_executor.layers.fused_moe.gfx906_moe_decode import (
     decode_experts,
     decode_experts_apply,
+    decode_experts_fp16,
+    decode_experts_fp16_apply,
 )
 from vllm.platforms.rocm import on_gfx906
 from vllm import _custom_ops as ops
@@ -308,6 +310,25 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
         if global_num_experts == -1:
             global_num_experts = E
+
+        if (
+            on_gfx906()
+            and hidden_states.dtype == w1.dtype == w2.dtype == torch.float16
+            and lora_unquantized_hidden_states is None
+            and self._lora_context is None
+            and self.w1_scale is None
+            and self.w2_scale is None
+            and self.w1_bias is None
+            and self.w2_bias is None
+            and a1q_scale is None
+            and expert_map is None
+            and not apply_router_weight_on_input
+            and activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
+            and decode_experts_fp16_apply(num_tokens * top_k_num)
+        ):
+            decode_experts_fp16(hidden_states, w1, w2, topk_weights, topk_ids, out=output)
+            return
 
         config = try_get_optimal_moe_config(
             w1.size(),
@@ -696,6 +717,7 @@ class TritonWNA16Experts(TritonExperts):
             and expert_map is None
             and not apply_router_weight_on_input
             and activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
             and self.block_shape is not None
             and decode_experts_apply(
                 num_tokens * top_k_num, self.block_shape[1], w2.size(1), w1.size(1) // 2
