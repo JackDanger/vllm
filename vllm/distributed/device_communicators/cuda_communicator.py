@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -141,7 +143,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         self.host_ar_comm: HostAllReduce | None = None
-        if "tp" in unique_name and self.world_size > 1 and on_gfx906():
+        if ("tp" in unique_name and self.world_size > 1 and on_gfx906()
+                and os.environ.get("VLLM_GFX906_HOST_AR", "1") != "0"):
             self.host_ar_comm = HostAllReduce(group=self.cpu_group, device=self.device)
 
         if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
