@@ -186,6 +186,11 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
 
 
 @triton.jit
+def _zero_non_finite(x):
+    return tl.where((x == x) & (tl.abs(x) < float("inf")), x, 0.0)
+
+
+@triton.jit
 def _hc_combine_kernel(
     block_ptr,
     res_ptr,
@@ -217,6 +222,7 @@ def _hc_combine_kernel(
 
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
+    block = _zero_non_finite(block.to(tl.float32))
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
 
     # Keeping HC as a broadcast dimension is faster here than four separate
@@ -307,6 +313,7 @@ def _hc_combine_norm_kernel(
     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
+    block = _zero_non_finite(block.to(tl.float32))
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
     inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
     # Round the materialized combine result before normalization. This matches

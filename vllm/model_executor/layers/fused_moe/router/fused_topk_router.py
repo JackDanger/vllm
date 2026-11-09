@@ -14,6 +14,13 @@ from vllm.model_executor.layers.fused_moe.config import (
     get_routing_method_type,
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+from vllm.model_executor.layers.fused_moe.router.gfx906_topk_softmax import (
+    topk_softmax as gfx906_topk_softmax,
+)
+from vllm.model_executor.layers.fused_moe.router.gfx906_topk_softmax import (
+    topk_softmax_applies,
+)
+from vllm.platforms.rocm import on_gfx906
 
 
 def _get_padding_mask(num_tokens: int) -> torch.Tensor | None:
@@ -30,13 +37,22 @@ def vllm_topk_softmax(
     gating_output: torch.Tensor,
     renormalize: bool = False,
 ) -> tuple[torch.Tensor, ...]:
+    is_padding = _get_padding_mask(topk_indices.shape[0])
+    if (
+        is_padding is None
+        and on_gfx906()
+        and topk_softmax_applies(gating_output, topk_indices.size(1))
+    ):
+        return gfx906_topk_softmax(
+            topk_weights, topk_indices, token_expert_indices, gating_output, renormalize
+        )
     ops.topk_softmax(
         topk_weights,
         topk_indices,
         token_expert_indices,
         gating_output,
         renormalize,
-        is_padding=_get_padding_mask(topk_indices.shape[0]),
+        is_padding=is_padding,
     )
 
     return topk_weights, topk_indices

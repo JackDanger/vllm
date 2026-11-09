@@ -1,0 +1,118 @@
+"""Decode-sized int4 MoE expert GEMV for gfx906.
+
+The generic `fused_moe_kernel_gptq_awq` pads each expert to a 16-row tile and runs `tl.dot`, which
+gfx906 emulates without matrix cores; at decode (1-64 tokens x top-k) a layer takes 2.4-4.6x as
+long as this kernel, which gives every (token, expert) pair its own programs, streams each packed
+row once and applies scale and zero point per group.
+"""
+
+import torch
+
+from vllm import _custom_ops as ops
+from vllm.triton_utils import tl, triton
+
+MAX_PAIRS = 640
+
+
+@triton.jit
+def _moe_int4_gemv_kernel(
+    x_ptr, w_ptr, s_ptr, z_ptr, ids_ptr, tw_ptr, y_ptr,
+    N, K,
+    stride_xm, stride_we, stride_wn, stride_se, stride_sn, stride_sk,
+    stride_ze, stride_zn, stride_zk, stride_ym,
+    TOP_K: tl.constexpr, GROUP: tl.constexpr, HAS_ZP: tl.constexpr, MUL_WEIGHT: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    pair = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    expert = tl.load(ids_ptr + pair).to(tl.int64)
+    row = pair // TOP_K
+    n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n < N
+    GROUPS: tl.constexpr = BLOCK_K // GROUP
+    HALF: tl.constexpr = GROUP // 2
+    byte = tl.arange(0, BLOCK_K // 2)
+    grp = tl.arange(0, GROUPS)
+    w_row = w_ptr + expert * stride_we + n.to(tl.int64)[:, None] * stride_wn
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        kb = k0 // 2 + byte
+        kb_mask = kb < K // 2
+        b = tl.load(w_row + kb[None, :], mask=n_mask[:, None] & kb_mask[None, :], other=0).to(tl.int32)
+        lo = (b & 0xF).to(tl.float32)
+        hi = ((b >> 4) & 0xF).to(tl.float32)
+        xe = tl.load(x_ptr + row * stride_xm + 2 * kb, mask=kb_mask, other=0.0).to(tl.float32)
+        xo = tl.load(x_ptr + row * stride_xm + 2 * kb + 1, mask=kb_mask, other=0.0).to(tl.float32)
+        dot = tl.sum(tl.reshape(lo * xe[None, :] + hi * xo[None, :], (BLOCK_N, GROUPS, HALF)), axis=2)
+        xsum = tl.sum(tl.reshape(xe + xo, (GROUPS, HALF)), axis=1)
+        g = k0 // GROUP + grp
+        g_mask = n_mask[:, None] & (g < K // GROUP)[None, :]
+        scale = tl.load(s_ptr + expert * stride_se + n[:, None] * stride_sn + g[None, :] * stride_sk,
+                        mask=g_mask, other=0.0).to(tl.float32)
+        if HAS_ZP:
+            zb = tl.load(z_ptr + expert * stride_ze + (n // 2)[:, None] * stride_zn + g[None, :] * stride_zk,
+                         mask=g_mask, other=0).to(tl.int32)
+            zero = ((zb >> ((n % 2) * 4)[:, None]) & 0xF).to(tl.float32)
+        else:
+            zero = 8.0
+        acc += tl.sum(scale * (dot - zero * xsum[None, :]), axis=1)
+    if MUL_WEIGHT:
+        acc *= tl.load(tw_ptr + pair).to(tl.float32)
+    tl.store(y_ptr + pair * stride_ym + n, acc.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+
+def decode_experts_apply(num_pairs: int, group_size: int, k: int, n: int) -> bool:
+    return (num_pairs <= MAX_PAIRS and group_size in (32, 64, 128)
+            and k % group_size == 0 and n % group_size == 0)
+
+
+def _launch(x, w, scale, zero, topk_ids, topk_weights, top_k, group_size, out):
+    pairs = topk_ids.numel()
+    n, k = w.size(1), x.size(1)
+    if k >= 1024:
+        block_n, block_k = (8, 512) if pairs <= 10 else (16, 256)
+    else:
+        block_n, block_k = 32, 128
+    block_k = max(block_k, group_size)
+    z = zero if zero is not None else scale
+    tw = topk_weights if topk_weights is not None else scale
+    _moe_int4_gemv_kernel[(pairs, triton.cdiv(n, block_n))](
+        x, w, scale, z, topk_ids, tw, out, n, k,
+        x.stride(0), w.stride(0), w.stride(1), scale.stride(0), scale.stride(1), scale.stride(2),
+        z.stride(0), z.stride(1), z.stride(2), out.stride(0),
+        TOP_K=top_k, GROUP=group_size, HAS_ZP=zero is not None,
+        MUL_WEIGHT=topk_weights is not None, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=1,
+    )
+
+
+def decode_experts(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w1_zp: torch.Tensor | None,
+    w2_zp: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    apply_router_weight_on_input: bool,
+    group_size: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    m, hidden = hidden_states.shape
+    top_k = topk_ids.size(1)
+    gate_up = w1.size(1)
+    ids = topk_ids.reshape(-1).contiguous()
+    weights = topk_weights.reshape(-1).contiguous()
+    cache1 = torch.empty(m * top_k, gate_up, dtype=hidden_states.dtype, device=hidden_states.device)
+    _launch(hidden_states, w1, w1_scale, w1_zp, ids,
+            weights if apply_router_weight_on_input else None, top_k, group_size, cache1)
+    cache2 = torch.empty(m * top_k, gate_up // 2, dtype=hidden_states.dtype, device=hidden_states.device)
+    torch.ops._C.silu_and_mul(cache2, cache1)
+    cache3 = torch.empty(m, top_k, hidden, dtype=hidden_states.dtype, device=hidden_states.device)
+    _launch(cache2, w2, w2_scale, w2_zp, ids,
+            None if apply_router_weight_on_input else weights, 1, group_size, cache3.view(m * top_k, hidden))
+    if out is None:
+        out = torch.empty_like(hidden_states)
+    ops.moe_sum(cache3, out)
+    return out

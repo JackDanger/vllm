@@ -18,9 +18,11 @@ from vllm.distributed.device_communicators.pynccl_allocator import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
+from .gfx906_host_all_reduce import HostAllReduce
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
@@ -137,6 +139,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.cpu_group,
                 device=self.device,
             )
+
+        self.host_ar_comm: HostAllReduce | None = None
+        if "tp" in unique_name and self.world_size > 1 and on_gfx906():
+            self.host_ar_comm = HostAllReduce(group=self.cpu_group, device=self.device)
 
         if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
@@ -303,6 +309,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def all_reduce(self, input_):
+        host_ar_comm = self.host_ar_comm
+        if host_ar_comm is not None and host_ar_comm.should_use(input_):
+            return host_ar_comm.all_reduce(input_)
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None

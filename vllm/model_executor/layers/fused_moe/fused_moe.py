@@ -22,6 +22,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     _get_config_dtype_str,
 )
+from vllm.model_executor.layers.fused_moe.gfx906_moe_int4 import (
+    decode_experts,
+    decode_experts_apply,
+)
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
@@ -1743,6 +1747,24 @@ def fused_experts_impl(
     top_k_num = topk_ids.size(1)
 
     M = num_tokens
+
+    if (
+        use_int4_w4a16
+        and on_gfx906()
+        and expert_map is None
+        and w1_bias is None
+        and w2_bias is None
+        and block_shape is not None
+        and activation_enum == MoEActivation.SILU
+        and gemm1_alpha is None
+        and gemm1_beta is None
+        and gemm1_clamp_limit is None
+        and decode_experts_apply(M * top_k_num, block_shape[1], K, N // 2)
+    ):
+        return decode_experts(
+            hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, topk_weights, topk_ids,
+            apply_router_weight_on_input, block_shape[1],
+        )
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,

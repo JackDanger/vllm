@@ -318,13 +318,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             raise ValueError("Invalid layer_type")
-        attn_out = torch.nan_to_num(attn_out, nan=0.0, posinf=0.0, neginf=0.0)
 
         mlp_hc = self.mlp_hyper_connection
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
-        mlp_out = torch.nan_to_num(self.mlp(block_input), nan=0.0, posinf=0.0, neginf=0.0)
+        mlp_out = self.mlp(block_input)
         return hidden_states, mlp_out, injection
 
 
