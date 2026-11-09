@@ -18,6 +18,20 @@ logger = init_logger(__name__)
 
 MAX_ROWS = 64
 SMALL_K = 512
+_NON_FINITE: dict[int, torch.Tensor] = {}
+
+
+def _non_finite_counter(device: torch.device) -> torch.Tensor:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _NON_FINITE:
+        _NON_FINITE[index] = torch.zeros(4, dtype=torch.int64, device=device)
+    return _NON_FINITE[index]
+
+
+def non_finite_outputs(device: torch.device) -> dict[str, int]:
+    """Non-finite dot2 GEMM outputs and inputs on this device since startup, and the last bad output's shape."""
+    out, inp, n, k = (int(v) for v in _non_finite_counter(device).tolist())
+    return {"out": out, "in": inp, "last_n": n, "last_k": k}
 
 
 @triton.jit
@@ -28,7 +42,7 @@ def _dot2(a, b, c):
 
 @triton.jit
 def _dot2_gemm_kernel(
-    x_ptr, w_ptr, b_ptr, y_ptr, M, N, K2, stride_xm2, stride_wn2, stride_ym,
+    x_ptr, w_ptr, b_ptr, y_ptr, bad_ptr, M, N, K2, stride_xm2, stride_wn2, stride_ym,
     HAS_BIAS: tl.constexpr, ROWS: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K2: tl.constexpr,
 ):
     n_idx = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -38,6 +52,7 @@ def _dot2_gemm_kernel(
     x32 = x_ptr.to(tl.pointer_type(tl.int32))
     w32 = w_ptr.to(tl.pointer_type(tl.int32))
     acc = tl.zeros((BLOCK_N, ROWS, BLOCK_K2), dtype=tl.float32)
+    bad_in = tl.zeros((ROWS, BLOCK_K2), dtype=tl.int32)
     for k0 in range(0, K2, BLOCK_K2):
         k_idx = k0 + tl.arange(0, BLOCK_K2)
         k_mask = k_idx < K2
@@ -45,13 +60,25 @@ def _dot2_gemm_kernel(
                     mask=n_mask[:, None] & k_mask[None, :], other=0)
         x = tl.load(x32 + m_idx[:, None] * stride_xm2 + k_idx[None, :],
                     mask=m_mask[:, None] & k_mask[None, :], other=0)
+        bad_in += (((x & 0x7C00) == 0x7C00) | ((x & 0x7C000000) == 0x7C000000)).to(tl.int32)
         acc = _dot2(tl.broadcast_to(w[:, None, :], (BLOCK_N, ROWS, BLOCK_K2)),
                     tl.broadcast_to(x[None, :, :], (BLOCK_N, ROWS, BLOCK_K2)), acc)
     out = tl.sum(acc, axis=2)
     if HAS_BIAS:
         out += tl.load(b_ptr + n_idx, mask=n_mask, other=0.0).to(tl.float32)[:, None]
+    valid = n_mask[:, None] & m_mask[None, :]
+    bad_out = tl.sum(tl.reshape((valid & ((out != out) | (tl.abs(out) > 65504.0))).to(tl.int32),
+                                (BLOCK_N * ROWS,)), axis=0)
+    if bad_out > 0:
+        tl.atomic_add(bad_ptr, bad_out.to(tl.int64))
+        tl.atomic_xchg(bad_ptr + 2, tl.zeros((), dtype=tl.int64) + N)
+        tl.atomic_xchg(bad_ptr + 3, tl.zeros((), dtype=tl.int64) + K2 * 2)
+    if tl.program_id(0) == 0:
+        bad_x = tl.sum(tl.reshape(bad_in, (ROWS * BLOCK_K2,)), axis=0)
+        if bad_x > 0:
+            tl.atomic_add(bad_ptr + 1, bad_x.to(tl.int64))
     tl.store(y_ptr + m_idx[None, :] * stride_ym + n_idx[:, None], out.to(y_ptr.dtype.element_ty),
-             mask=n_mask[:, None] & m_mask[None, :])
+             mask=valid)
 
 
 @triton.jit
@@ -130,7 +157,7 @@ def skinny_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
     rows = triton.next_power_of_2(m)
     block_n, block_k2, num_warps = _launch_shape(n, k, rows)
     _dot2_gemm_kernel[(triton.cdiv(n, block_n),)](
-        x2, weight, bias if bias is not None else weight, y, m, n, k // 2,
+        x2, weight, bias if bias is not None else weight, y, _non_finite_counter(x.device), m, n, k // 2,
         x2.stride(0) // 2, weight.stride(0) // 2, y.stride(0),
         HAS_BIAS=bias is not None, ROWS=rows, BLOCK_N=block_n, BLOCK_K2=block_k2,
         num_warps=num_warps,
