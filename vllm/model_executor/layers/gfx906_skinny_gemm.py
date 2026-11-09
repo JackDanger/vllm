@@ -117,7 +117,7 @@ def _launch_shape(n: int, k: int, rows: int) -> tuple[int, int, int]:
 
 
 def skinny_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-    logger.info_once("gfx906 fast path: dot2 skinny fp16 GEMM for 1-%d rows", MAX_ROWS)
+    logger.info_once("gfx906 fast path: skinny fp16 GEMM (dot2) for 1-%d rows", MAX_ROWS)
     n, k = weight.shape
     x2 = x.reshape(-1, k)
     if x2.stride(-1) != 1 or x2.stride(0) % 2 or x2.data_ptr() % 4:
