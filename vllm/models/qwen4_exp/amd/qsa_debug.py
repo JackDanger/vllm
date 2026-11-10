@@ -56,10 +56,8 @@ def report_gdn(layer_name, core_attn_out, num_actual_tokens, num_prefill_tokens)
     if num_prefill_tokens < 512 or not _rank0():
         return
     from .ops.hc import non_finite_zeroed
-    from vllm.model_executor.layers.gfx906_skinny_gemm import non_finite_outputs
 
     o_max, o_bad = _stats(core_attn_out[:num_actual_tokens])
     logger.warning("GDNDBG %s %s", layer_name, json.dumps(
         {"tokens": num_actual_tokens, "prefill_tokens": num_prefill_tokens, "o_max": o_max, "o_bad": o_bad,
-         "hc_zeroed": non_finite_zeroed(core_attn_out.device),
-         "gemm_non_finite": non_finite_outputs(core_attn_out.device)}))
+         "hc_zeroed": non_finite_zeroed(core_attn_out.device)}))
