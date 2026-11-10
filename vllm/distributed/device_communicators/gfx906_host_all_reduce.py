@@ -8,7 +8,10 @@ races ahead into the next collective cannot overwrite data a slower rank is stil
 
 Each block is one wave, so the release on its flag orders every store the block made. Flags are
 polled with system-scope atomics: plain loads keep hitting the GPU's L2 copy of the host line and
-never see a peer's write. Epochs are 64-bit and never wrap. A peer that never arrives means the
+never see a peer's write. Each flag word also carries the low half of the epoch and an integer
+checksum of the block, one word per parity, so a reader that loads data that is not what its writer
+published re-reads it with system-scope atomics until it agrees, counting each retry: the count is
+the direct evidence for or against a stale or late partial. Epochs are 64-bit and never wrap. A peer that never arrives means the
 ranks disagree on how many collectives they have run, and every later result would be wrong, so
 the kernel traps instead of summing stale data. The bound is minutes, so a rank that is merely
 slow (a JIT compile mid-request) is waited for.
@@ -31,6 +34,8 @@ logger = init_logger(__name__)
 MAX_ELEMS = 16384
 BLOCK = 1024
 SPIN_LIMIT = 1_000_000_000
+RETRY_LIMIT = 100_000
+_RETRIES: dict[int, torch.Tensor] = {}
 MAX_BLOCKS = triton.cdiv(MAX_ELEMS, BLOCK)
 FLAG_STRIDE = 16
 _HIP_HOST_REGISTER_PORTABLE_MAPPED = 0x1 | 0x2
@@ -43,32 +48,59 @@ def _trap(x):
 
 
 @triton.jit
-def _host_all_reduce_kernel(inp_ptr, out_ptr, data_ptr, flag_ptr, epoch_ptr, n, rank,
+def _checksum(v):
+    return tl.sum(v.to(tl.int16, bitcast=True).to(tl.int32), axis=0).to(tl.int64)
+
+
+@triton.jit
+def _atomic_read(slot_ptr, block, n, BLOCK: tl.constexpr):
+    offs = block * BLOCK + tl.arange(0, BLOCK)
+    pairs = block * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
+    words = slot_ptr.to(tl.pointer_type(tl.int32)) + pairs
+    v = tl.atomic_add(words, tl.zeros((BLOCK // 2,), dtype=tl.int32), mask=pairs * 2 < n,
+                      sem="acquire", scope="sys")
+    lo = (v & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
+    hi = ((v >> 16) & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
+    return tl.where(offs < n, tl.reshape(tl.join(lo, hi), (BLOCK,)), 0.0)
+
+
+@triton.jit
+def _host_all_reduce_kernel(inp_ptr, out_ptr, data_ptr, flag_ptr, epoch_ptr, retries_ptr, n, rank,
                             WORLD: tl.constexpr, MAX_ELEMS: tl.constexpr, MAX_BLOCKS: tl.constexpr,
                             FLAG_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
-                            SPIN_LIMIT: tl.constexpr):
+                            SPIN_LIMIT: tl.constexpr, RETRY_LIMIT: tl.constexpr):
     block = tl.program_id(0)
     epoch = tl.load(epoch_ptr + block) + 1
     offs = block * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     slots = data_ptr + (epoch & 1) * WORLD * MAX_ELEMS
-    tl.store(slots + rank * MAX_ELEMS + offs, tl.load(inp_ptr + offs, mask=mask), mask=mask,
-             cache_modifier=".wt")
-    tl.atomic_xchg(flag_ptr + (rank * MAX_BLOCKS + block) * FLAG_STRIDE, epoch, sem="release", scope="sys")
-    missing = 0
-    for peer in tl.static_range(WORLD):
-        flag = flag_ptr + (peer * MAX_BLOCKS + block) * FLAG_STRIDE
-        seen = tl.atomic_add(flag, 0, sem="acquire", scope="sys")
-        spins = 0
-        while (seen < epoch) & (spins < SPIN_LIMIT):
-            seen = tl.atomic_add(flag, 0, sem="acquire", scope="sys")
-            spins += 1
-        missing += (seen < epoch).to(tl.int32)
-    if missing > 0:
-        _trap(missing)
+    mine = tl.load(inp_ptr + offs, mask=mask, other=0.0)
+    tl.store(slots + rank * MAX_ELEMS + offs, mine, mask=mask, cache_modifier=".wt")
+    tag = epoch & 0xFFFFFFFF
+    parity = epoch & 1
+    word = (tag << 32) | (_checksum(mine) & 0xFFFFFFFF)
+    tl.atomic_xchg(flag_ptr + (rank * MAX_BLOCKS + block) * FLAG_STRIDE + parity, word,
+                   sem="release", scope="sys")
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for peer in tl.static_range(WORLD):
-        acc += tl.load(slots + peer * MAX_ELEMS + offs, mask=mask, other=0.0, cache_modifier=".cv").to(tl.float32)
+        flag = flag_ptr + (peer * MAX_BLOCKS + block) * FLAG_STRIDE + parity
+        seen = tl.atomic_add(flag, 0, sem="acquire", scope="sys")
+        spins = 0
+        while ((seen >> 32) & 0xFFFFFFFF != tag) & (spins < SPIN_LIMIT):
+            seen = tl.atomic_add(flag, 0, sem="acquire", scope="sys")
+            spins += 1
+        if (seen >> 32) & 0xFFFFFFFF != tag:
+            _trap(spins)
+        want = seen & 0xFFFFFFFF
+        part = tl.load(slots + peer * MAX_ELEMS + offs, mask=mask, other=0.0, cache_modifier=".cv")
+        tries = 0
+        while ((_checksum(part) & 0xFFFFFFFF) != want) & (tries < RETRY_LIMIT):
+            tl.atomic_add(retries_ptr, 1)
+            part = _atomic_read(slots + peer * MAX_ELEMS, block, n, BLOCK)
+            tries += 1
+        if (_checksum(part) & 0xFFFFFFFF) != want:
+            _trap(tries)
+        acc += part.to(tl.float32)
     tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
     tl.store(epoch_ptr + block, epoch)
 
@@ -121,6 +153,7 @@ class HostAllReduce:
             self.epochs = torch.zeros(MAX_BLOCKS, dtype=torch.int64, device=device)
         self._data = _DevicePointer(device_address, torch.float16)
         self._flags = _DevicePointer(device_address + data_bytes, torch.int64)
+        self.retries = _RETRIES.setdefault(device.index, torch.zeros(1, dtype=torch.int64, device=device))
 
     def should_use(self, inp: torch.Tensor) -> bool:
         return inp.dtype == torch.float16 and inp.is_contiguous() and inp.numel() <= MAX_ELEMS
@@ -131,8 +164,14 @@ class HostAllReduce:
         out = torch.empty_like(inp)
         n = inp.numel()
         _host_all_reduce_kernel[(triton.cdiv(n, BLOCK),)](
-            inp, out, self._data, self._flags, self.epochs, n, self.rank,
+            inp, out, self._data, self._flags, self.epochs, self.retries, n, self.rank,
             WORLD=self.world_size, MAX_ELEMS=MAX_ELEMS, MAX_BLOCKS=MAX_BLOCKS,
-            FLAG_STRIDE=FLAG_STRIDE, BLOCK=BLOCK, SPIN_LIMIT=SPIN_LIMIT, num_warps=1,
+            FLAG_STRIDE=FLAG_STRIDE, BLOCK=BLOCK, SPIN_LIMIT=SPIN_LIMIT, RETRY_LIMIT=RETRY_LIMIT, num_warps=1,
         )
         return out
+
+
+def checksum_retries(device: torch.device) -> int:
+    """Peer blocks this device re-read because their data disagreed with the writer's checksum."""
+    retries = _RETRIES.get(device.index)
+    return int(retries.item()) if retries is not None else 0
