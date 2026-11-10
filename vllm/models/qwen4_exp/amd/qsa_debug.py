@@ -53,14 +53,15 @@ def report_qsa(layer_name, hidden, output, selected, query_start_loc, seq_lens) 
 
 
 def report_gdn(layer_name, core_attn_out, num_actual_tokens, num_prefill_tokens) -> None:
-    if num_prefill_tokens < 512 or not _rank0():
+    if num_prefill_tokens < 512:
         return
     from vllm.distributed.device_communicators.gfx906_host_all_reduce import checksum_retries
 
     from .ops.hc import non_finite_zeroed
 
     o_max, o_bad = _stats(core_attn_out[:num_actual_tokens])
+    zeroed_real, zeroed_padding = non_finite_zeroed(core_attn_out.device)
     logger.warning("GDNDBG %s %s", layer_name, json.dumps(
         {"tokens": num_actual_tokens, "prefill_tokens": num_prefill_tokens, "o_max": o_max, "o_bad": o_bad,
-         "hc_zeroed": non_finite_zeroed(core_attn_out.device),
+         "hc_zeroed": zeroed_real, "hc_zeroed_padding": zeroed_padding,
          "ar_retries": checksum_retries(core_attn_out.device)}))
