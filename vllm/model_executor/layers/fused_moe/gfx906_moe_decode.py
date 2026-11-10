@@ -3,9 +3,7 @@
 The generic `fused_moe_kernel_gptq_awq` pads each expert to a 16-row tile and runs `tl.dot`, which
 gfx906 emulates without matrix cores; at decode (1-64 tokens x top-k) a layer takes 2.4-4.6x as
 long as this kernel, which gives every (token, expert) pair its own programs, streams each packed
-row once and applies scale and zero point per group. Each weight byte becomes an fp16 pair
-(1024 + nibble, via the exponent bits) that `v_dot2_f32_f16` multiplies with an activation pair, and
-the 1024 offset folds into the zero-point correction. The fp16 variant serves unquantized experts
+row once and applies scale and zero point per group. The fp16 variant serves unquantized experts
 (the MTP layer's), which the generic `fused_moe_kernel` runs the same padded way.
 """
 
@@ -18,12 +16,6 @@ from vllm.triton_utils import tl, triton
 logger = init_logger(__name__)
 
 MAX_PAIRS = 640
-
-
-@triton.jit
-def _dot2(a, b, c):
-    return tl.inline_asm_elementwise("v_dot2_f32_f16 $0, $1, $2, $3", "=v,v,v,v", [a, b, c],
-                                     dtype=tl.float32, is_pure=True, pack=1)
 MAX_FP16_PAIRS = 160
 
 
@@ -49,21 +41,18 @@ def _moe_int4_gemv_kernel(
     HALF: tl.constexpr = GROUP // 2
     byte = tl.arange(0, BLOCK_K // 2)
     grp = tl.arange(0, GROUPS)
-    x32 = x_ptr.to(tl.pointer_type(tl.int32))
     w_row = w_ptr + expert * stride_we + n.to(tl.int64)[:, None] * stride_wn
-    ones = tl.full((BLOCK_K // 2,), 0x3C003C00, dtype=tl.int32)
     acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         kb = k0 // 2 + byte
         kb_mask = kb < K // 2
         b = tl.load(w_row + kb[None, :], mask=n_mask[:, None] & kb_mask[None, :], other=0).to(tl.int32)
-        q = ((b & 0xF) | 0x6400) | ((((b >> 4) & 0xF) | 0x6400) << 16)
-        xp = tl.load(x32 + row * (stride_xm // 2) + kb, mask=kb_mask, other=0)
-        d = _dot2(q, tl.broadcast_to(xp[None, :], (BLOCK_N, BLOCK_K // 2)),
-                  tl.zeros((BLOCK_N, BLOCK_K // 2), dtype=tl.float32))
-        dot = tl.sum(tl.reshape(d, (BLOCK_N, GROUPS, HALF)), axis=2)
-        xsum = tl.sum(tl.reshape(_dot2(xp, ones, tl.zeros((BLOCK_K // 2,), dtype=tl.float32)), (GROUPS, HALF)),
-                      axis=1)
+        lo = (b & 0xF).to(tl.float32)
+        hi = ((b >> 4) & 0xF).to(tl.float32)
+        xe = tl.load(x_ptr + row * stride_xm + 2 * kb, mask=kb_mask, other=0.0).to(tl.float32)
+        xo = tl.load(x_ptr + row * stride_xm + 2 * kb + 1, mask=kb_mask, other=0.0).to(tl.float32)
+        dot = tl.sum(tl.reshape(lo * xe[None, :] + hi * xo[None, :], (BLOCK_N, GROUPS, HALF)), axis=2)
+        xsum = tl.sum(tl.reshape(xe + xo, (GROUPS, HALF)), axis=1)
         g = k0 // GROUP + grp
         g_mask = n_mask[:, None] & (g < K // GROUP)[None, :]
         scale = tl.load(s_ptr + expert * stride_se + n[:, None] * stride_sn + g[None, :] * stride_sk,
@@ -71,9 +60,9 @@ def _moe_int4_gemv_kernel(
         if HAS_ZP:
             zb = tl.load(z_ptr + expert * stride_ze + (n // 2)[:, None] * stride_zn + g[None, :] * stride_zk,
                          mask=g_mask, other=0).to(tl.int32)
-            zero = ((zb >> ((n % 2) * 4)[:, None]) & 0xF).to(tl.float32) + 1024.0
+            zero = ((zb >> ((n % 2) * 4)[:, None]) & 0xF).to(tl.float32)
         else:
-            zero = 1032.0
+            zero = 8.0
         acc += tl.sum(scale * (dot - zero * xsum[None, :]), axis=1)
     if MUL_WEIGHT:
         acc *= tl.load(tw_ptr + pair).to(tl.float32)
@@ -93,9 +82,9 @@ def _launch(x, w, scale, zero, topk_ids, topk_weights, top_k, group_size, out):
     pairs = topk_ids.numel()
     n, k = w.size(1), x.size(1)
     if k >= 1024:
-        block_n, block_k = 16, 512
+        block_n, block_k = (8, 512) if pairs <= 10 else (16, 256)
     else:
-        block_n, block_k = (16, 128) if pairs <= 20 else (32, 128) if pairs <= 160 else (64, 128)
+        block_n, block_k = 32, 128
     block_k = max(block_k, group_size)
     z = zero if zero is not None else scale
     tw = topk_weights if topk_weights is not None else scale
