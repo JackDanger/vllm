@@ -49,7 +49,7 @@ def _moe_int4_gemv_kernel(
     HALF: tl.constexpr = GROUP // 2
     byte = tl.arange(0, BLOCK_K // 2)
     grp = tl.arange(0, GROUPS)
-    x32 = x_ptr.to(tl.pointer_type(tl.int32))
+    x_pairs = (x_ptr + row * stride_xm).to(tl.pointer_type(tl.int32))
     w_row = w_ptr + expert * stride_we + n.to(tl.int64)[:, None] * stride_wn
     ones = tl.full((BLOCK_K // 2,), 0x3C003C00, dtype=tl.int32)
     acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
@@ -58,7 +58,7 @@ def _moe_int4_gemv_kernel(
         kb_mask = kb < K // 2
         b = tl.load(w_row + kb[None, :], mask=n_mask[:, None] & kb_mask[None, :], other=0).to(tl.int32)
         q = ((b & 0xF) | 0x6400) | ((((b >> 4) & 0xF) | 0x6400) << 16)
-        xp = tl.load(x32 + row * (stride_xm // 2) + kb, mask=kb_mask, other=0)
+        xp = tl.load(x_pairs + kb, mask=kb_mask, other=0)
         d = _dot2(q, tl.broadcast_to(xp[None, :], (BLOCK_N, BLOCK_K // 2)),
                   tl.zeros((BLOCK_N, BLOCK_K // 2), dtype=tl.float32))
         dot = tl.sum(tl.reshape(d, (BLOCK_N, GROUPS, HALF)), axis=2)
