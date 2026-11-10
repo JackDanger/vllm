@@ -5,8 +5,9 @@ bandwidth (a 4096x2560 weight takes ~460 us at 1-16 rows against ~26 us at bandw
 issues one per dense projection per layer. The dot2 kernel streams each weight tile once for all
 rows and multiplies fp16 pairs with `v_dot2_f32_f16` into fp32 lanes that are reduced once at the
 end, so past a few rows it is bounded by that instruction rather than by the conversions and
-per-step reductions of an fp32 broadcast. Short-K weights past 16 rows go to a tiled `tl.dot`
-kernel instead; both beat rocBLAS up to the 64-row decode ceiling.
+per-step reductions of an fp32 broadcast. Short-K weights past 16 rows, and large weights past 32
+rows, go to a tiled `tl.dot` kernel instead, with launch shapes swept per shape class; both beat
+rocBLAS up to the 64-row decode ceiling.
 """
 
 import torch
@@ -75,13 +76,29 @@ def _small_m_gemm_kernel(
              mask=(m[:, None] < M) & (n[None, :] < N))
 
 
-def _tiled_gemm(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, y: torch.Tensor):
+def _tiled_shape(m: int, n: int, k: int) -> tuple[int, int, int, int] | None:
+    if k <= SMALL_K:
+        if m <= 16:
+            return None
+        if n >= 8192:
+            return (32, 64, 32, 1) if m <= 32 else (32, 128, 16, 1)
+        return 16, 128, 32, 2
+    if m > 32 and k >= 2560 and n >= 4096:
+        if n >= 16384:
+            return 64, 128, 16, 1
+        return (64, 64, 16, 1) if n >= 8192 else (32, 64, 32, 1)
+    return None
+
+
+def _tiled_gemm(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, y: torch.Tensor,
+                shape: tuple[int, int, int, int]):
     m, k = x2.shape
     n = weight.size(0)
-    _small_m_gemm_kernel[(triton.cdiv(n, 128), triton.cdiv(m, 16))](
+    block_m, block_n, block_k, num_warps = shape
+    _small_m_gemm_kernel[(triton.cdiv(n, block_n), triton.cdiv(m, block_m))](
         x2, weight, bias if bias is not None else weight, y, m, n, k,
         x2.stride(0), weight.stride(0), y.stride(0),
-        HAS_BIAS=bias is not None, BLOCK_M=16, BLOCK_N=128, BLOCK_K=32, num_warps=2,
+        HAS_BIAS=bias is not None, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=num_warps,
     )
 
 
@@ -124,8 +141,9 @@ def skinny_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
         x2 = x2.contiguous()
     m = x2.shape[0]
     y = torch.empty(m, n, dtype=x.dtype, device=x.device)
-    if m > 16 and k <= SMALL_K:
-        _tiled_gemm(x2, weight, bias, y)
+    tiled = _tiled_shape(m, n, k)
+    if tiled is not None:
+        _tiled_gemm(x2, weight, bias, y, tiled)
         return y.reshape(*x.shape[:-1], n)
     rows = triton.next_power_of_2(m)
     block_n, block_k2, num_warps = _launch_shape(n, k, rows)
