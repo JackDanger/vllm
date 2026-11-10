@@ -14,7 +14,9 @@ published re-reads it with system-scope atomics until it agrees, counting each r
 the direct evidence for or against a stale or late partial. Epochs are 64-bit and never wrap. A peer that never arrives means the
 ranks disagree on how many collectives they have run, and every later result would be wrong, so
 the kernel traps instead of summing stale data. The bound is minutes, so a rank that is merely
-slow (a JIT compile mid-request) is waited for.
+slow (a JIT compile mid-request) is waited for. The buffer is locked in RAM: it is registered with
+the GPU driver but not pinned, and kswapd swapping one of its pages out makes KFD stop every
+queue until the mapping is restored, which stalled decode for tens of seconds under memory pressure.
 """
 
 import ctypes
@@ -114,6 +116,13 @@ class _DevicePointer:
         return self.address
 
 
+def _lock_in_ram(address: int, size: int) -> None:
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.mlock(ctypes.c_void_p(address), ctypes.c_size_t(size)) != 0:
+        raise RuntimeError(f"mlock of the {size}-byte host all-reduce buffer failed: "
+                           f"{os.strerror(ctypes.get_errno())} (raise the container's memlock limit)")
+
+
 def _map_into_device(address: int, size: int) -> int:
     hip = ctypes.CDLL("libamdhip64.so")
     rc = hip.hipHostRegister(ctypes.c_void_p(address), ctypes.c_size_t(size),
@@ -148,6 +157,7 @@ class HostAllReduce:
         if self.rank == 0:
             os.unlink(path)
         host_address = ctypes.addressof(ctypes.c_char.from_buffer(self._mapping))
+        _lock_in_ram(host_address, size)
         with torch.cuda.device(device):
             device_address = _map_into_device(host_address, size)
             self.epochs = torch.zeros(MAX_BLOCKS, dtype=torch.int64, device=device)
