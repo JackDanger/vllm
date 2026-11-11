@@ -1103,7 +1103,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # All kernels use BT = chunk_size, so a single pass with T = chunk_size
         # is sufficient to populate every autotuner cache. Mirror the real
         # prefill path here: build q/k/v/g/beta via fused_post_conv_prep and
-        # then run chunk_gated_delta_rule with in-kernel L2 norm disabled.
+        # then run chunk_gated_delta_rule with in-kernel L2 norm off and on: the
+        # live prefill paths use both, and each tunes its own kernels.
         T = FLA_CHUNK_SIZE
         dummy_mixed_qkv = torch.randn(
             T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
@@ -1148,19 +1149,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, T)
 
         try:
-            self.chunk_gated_delta_rule(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                initial_state=state,
-                output_final_state=True,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                chunk_offsets=chunk_offsets,
-                use_qk_l2norm_in_kernel=False,
-            )
+            for use_qk_l2norm_in_kernel in (False, True):
+                self.chunk_gated_delta_rule(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    initial_state=state.clone(),
+                    output_final_state=True,
+                    cu_seqlens=cu_seqlens,
+                    chunk_indices=chunk_indices,
+                    chunk_offsets=chunk_offsets,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                )
         except Exception:
             logger.warning(
                 "GDN prefill kernel warmup (T=%d) failed for "
