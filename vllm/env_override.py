@@ -871,3 +871,10 @@ if os.environ.get("VLLM_TRITON_FORCE_FIRST_CONFIG", "0").strip().lower() in (
     )
 
     _install_force_first_config()
+
+if os.environ.get("VLLM_FILL_UNINITIALIZED_NAN", "0").strip().lower() in (
+    "1",
+    "true",
+):
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
