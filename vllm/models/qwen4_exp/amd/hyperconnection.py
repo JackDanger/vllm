@@ -39,6 +39,7 @@ from .ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
+    register_site,
     hc_up_gate_mix,
 )
 
@@ -73,6 +74,7 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        self.site = register_site(prefix)
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -165,6 +167,7 @@ class GatedResidual(nn.Module):
             self.hc_norm.weight,
             self.config.rms_norm_eps,
             self.hc_count,
+            self.site,
         )
 
         if self.use_combine:
@@ -186,7 +189,7 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         injection: torch.Tensor,
     ) -> torch.Tensor:
-        return hc_combine(hidden_states, block_output, injection, self.hc_count)
+        return hc_combine(hidden_states, block_output, injection, self.hc_count, self.site)
 
     @property
     def hyper_hidden_size(self) -> int:

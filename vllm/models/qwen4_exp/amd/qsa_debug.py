@@ -1,10 +1,12 @@
 import json
 import logging
 import os
+import time
 
 import torch
 
 FLAG = "/workspace/.qsa_debug"
+HC_EVENTS = "/workspace/.hc_events.jsonl"
 MIN_SEQ = 16000
 logger = logging.getLogger("vllm.qsa_debug")
 
@@ -61,8 +63,21 @@ def report_gdn(layer_name, core_attn_out, num_actual_tokens, num_prefill_tokens)
 
     o_max, o_bad = _stats(core_attn_out[:num_actual_tokens])
     zeroed_real, zeroed_padding = non_finite_zeroed(core_attn_out.device)
+    events = non_finite_events(core_attn_out.device)
+    if events:
+        _append_hc_events(layer_name, num_actual_tokens, num_prefill_tokens, events)
     logger.warning("GDNDBG %s %s", layer_name, json.dumps(
         {"tokens": num_actual_tokens, "prefill_tokens": num_prefill_tokens, "o_max": o_max, "o_bad": o_bad,
-         "hc_zeroed": zeroed_real, "hc_zeroed_padding": zeroed_padding,
-         "hc_events": non_finite_events(core_attn_out.device),
+         "hc_zeroed": zeroed_real, "hc_zeroed_padding": zeroed_padding, "hc_events": len(events),
          "ar_retries": checksum_retries(core_attn_out.device)}))
+
+
+def _append_hc_events(layer_name, tokens, prefill_tokens, events) -> None:
+    """One JSON line per report that saw real-token zeroing events, in a file of its own so
+    container log line splitting never truncates it."""
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    with open(HC_EVENTS, "a") as f:
+        f.write(json.dumps({"time": round(time.time(), 3), "rank": get_tensor_model_parallel_rank(),
+                            "reported_at": layer_name, "tokens": tokens, "prefill_tokens": prefill_tokens,
+                            "events": events}) + "\n")

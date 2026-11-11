@@ -250,7 +250,7 @@ EVENT_CAPACITY = 4096
 EVENT_FIELDS = 4
 _EVENTS: dict[int, torch.Tensor] = {}
 _EVENTS_READ: dict[int, int] = {}
-_CALLS = {"context": None, "index": 0}
+_SITES: list[str] = []
 
 
 def _device_index(device: torch.device) -> int:
@@ -279,9 +279,11 @@ def non_finite_zeroed(device: torch.device) -> tuple[int, int]:
 
 
 def non_finite_events(device: torch.device) -> list[dict[str, int]]:
-    """Real-token zeroing events recorded since the last call: which HC combine call of the forward
-    pass (its position, so the layer), the row, the batch's row count and how many values it lost.
-    Padding rows are counted but not recorded. Only the first EVENT_CAPACITY events are kept."""
+    """Real-token zeroing events recorded since the last call: the HC module that consumed the bad
+    block output (layers.N.attn_hyper_connection consumes layer N-1's MLP output,
+    layers.N.mlp_hyper_connection consumes layer N's attention output), the row, the batch's row
+    count and how many values it lost. Padding rows are counted but not recorded. Only the first
+    EVENT_CAPACITY events are kept."""
     index = _device_index(device)
     recorded = min(int(_zeroed_counter(device)[2].item()), EVENT_CAPACITY)
     start = _EVENTS_READ.get(index, 0)
@@ -289,18 +291,18 @@ def non_finite_events(device: torch.device) -> list[dict[str, int]]:
     if recorded <= start:
         return []
     rows = _event_ring(device).view(EVENT_CAPACITY, EVENT_FIELDS)[start:recorded].tolist()
-    return [dict(zip(("call", "row", "rows", "bad"), r)) for r in rows]
+    return [{"site": _site_name(site), "row": row, "rows": batch, "bad": bad} for site, row, batch, bad in rows]
 
 
-def _call_index() -> int:
-    from vllm.forward_context import get_forward_context, is_forward_context_available
+def register_site(name: str) -> int:
+    """Number an HC module for event records; every rank builds the model in the same order, so
+    the numbers agree across ranks."""
+    _SITES.append(name)
+    return len(_SITES) - 1
 
-    context = get_forward_context() if is_forward_context_available() else None
-    if context is not _CALLS["context"]:
-        _CALLS["context"] = context
-        _CALLS["index"] = 0
-    _CALLS["index"] += 1
-    return _CALLS["index"]
+
+def _site_name(site: int) -> str:
+    return _SITES[site] if 0 <= site < len(_SITES) else "unlabelled"
 
 
 def _token_slots(rows: int) -> torch.Tensor | None:
@@ -318,7 +320,7 @@ def _token_slots(rows: int) -> torch.Tensor | None:
 
 
 @triton.jit
-def _zero_non_finite(x, zeroed_ptr, slots_ptr, events_ptr, call, rows, row, count, HAS_SLOTS: tl.constexpr,
+def _zero_non_finite(x, zeroed_ptr, slots_ptr, events_ptr, site, rows, row, count, HAS_SLOTS: tl.constexpr,
                      EVENT_CAPACITY: tl.constexpr, EVENT_FIELDS: tl.constexpr):
     finite = (x == x) & (tl.abs(x) < float("inf"))
     if count:
@@ -332,7 +334,7 @@ def _zero_non_finite(x, zeroed_ptr, slots_ptr, events_ptr, call, rows, row, coun
                 slot = tl.atomic_add(zeroed_ptr + 2, 1)
                 if slot < EVENT_CAPACITY:
                     base = events_ptr + slot * EVENT_FIELDS
-                    tl.store(base, call)
+                    tl.store(base, site)
                     tl.store(base + 1, row)
                     tl.store(base + 2, rows)
                     tl.store(base + 3, bad.to(tl.int32))
@@ -344,7 +346,7 @@ def _hc_combine_kernel(
     zeroed_ptr,
     slots_ptr,
     events_ptr,
-    call,
+    site,
     rows,
     block_ptr,
     res_ptr,
@@ -379,7 +381,7 @@ def _hc_combine_kernel(
 
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
-    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, events_ptr, call, rows, row, True,
+    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, events_ptr, site, rows, row, True,
                              HAS_SLOTS, EVENT_CAPACITY, EVENT_FIELDS)
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
 
@@ -398,6 +400,7 @@ def _hc_combine(
     block_output: torch.Tensor,
     injection_logits: torch.Tensor,
     hc_count: int,
+    site: int,
 ) -> torch.Tensor:
     N, DIM = residual.shape
     assert DIM % hc_count == 0
@@ -416,7 +419,7 @@ def _hc_combine(
         zeroed,
         zeroed if slots is None else slots,
         _event_ring(block_output.device),
-        _call_index(),
+        site,
         N,
         block_output,
         residual,
@@ -442,7 +445,7 @@ def _hc_combine_norm_kernel(
     zeroed_ptr,
     slots_ptr,
     events_ptr,
-    call,
+    site,
     rows,
     block_ptr,
     res_ptr,
@@ -489,7 +492,7 @@ def _hc_combine_norm_kernel(
     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
-    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, events_ptr, call, rows, row,
+    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, events_ptr, site, rows, row,
                              stream == 0, HAS_SLOTS, EVENT_CAPACITY, EVENT_FIELDS)
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
     inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
@@ -522,6 +525,7 @@ def _hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    site: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     N, DIM = residual.shape
     assert DIM % hc_count == 0
@@ -543,7 +547,7 @@ def _hc_combine_norm(
         zeroed,
         zeroed if slots is None else slots,
         _event_ring(block_output.device),
-        _call_index(),
+        site,
         N,
         block_output,
         residual,
@@ -585,8 +589,9 @@ def _hc_combine_fake(
     block_output: torch.Tensor,
     injection_logits: torch.Tensor,
     hc_count: int,
+    site: int,
 ) -> torch.Tensor:
-    del block_output, injection_logits, hc_count
+    del block_output, injection_logits, hc_count, site
     return residual.new_empty(residual.shape)
 
 
@@ -597,8 +602,9 @@ def _hc_combine_norm_fake(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    site: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del block_output, injection_logits, norm_weight, eps, hc_count
+    del block_output, injection_logits, norm_weight, eps, hc_count, site
     return residual.new_empty(residual.shape), residual.new_empty(residual.shape)
 
 
@@ -659,9 +665,10 @@ def hc_combine(
     block_output: torch.Tensor,
     injection_logits: torch.Tensor,
     hc_count: int,
+    site: int = -1,
 ) -> torch.Tensor:
     return torch.ops.vllm.qwen4_exp_hc_combine(
-        residual, block_output, injection_logits, hc_count
+        residual, block_output, injection_logits, hc_count, site
     )
 
 
@@ -672,6 +679,7 @@ def hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    site: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops.vllm.qwen4_exp_hc_combine_norm(
         residual,
@@ -680,6 +688,7 @@ def hc_combine_norm(
         norm_weight,
         eps,
         hc_count,
+        site,
     )
 
 
@@ -690,4 +699,5 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "hc_up_gate_mix",
+    "register_site",
 ]
