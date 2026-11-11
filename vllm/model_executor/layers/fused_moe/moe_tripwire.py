@@ -81,6 +81,8 @@ _active: Record | None = None
 _pending: Record | None = None
 _dumps = 0
 _warned = False
+_watched = {"forwards": 0, "rows": 0}
+HEARTBEAT_EVERY = 2000
 
 
 def layer_index(layer_name: str) -> int | None:
@@ -209,8 +211,6 @@ def first_bad_detail(record: Record) -> dict[str, Any] | None:
 
 def write_event(record: Record) -> None:
     """Append one JSON line describing the record's bad rows."""
-    directory = output_dir()
-    os.makedirs(directory, exist_ok=True)
     now = time.time()
     line = {
         "time": now,
@@ -225,6 +225,13 @@ def write_event(record: Record) -> None:
         "first_bad_row": first_bad_detail(record),
         "dump": record.dump,
     }
+    append_line(line)
+
+
+def append_line(line: dict[str, Any]) -> None:
+    """Append one JSON line to the tripwire log in a single write, so ranks never interleave."""
+    directory = output_dir()
+    os.makedirs(directory, exist_ok=True)
     payload = (json.dumps(line) + "\n").encode()
     fd = os.open(
         os.path.join(directory, LOG_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644
@@ -260,6 +267,11 @@ def _begin(runner: "MoERunner", hidden_states: torch.Tensor) -> None:
     _active = None
     if capturing():
         return
+    _watched["forwards"] += 1
+    _watched["rows"] += hidden_states.shape[0]
+    if _watched["forwards"] % HEARTBEAT_EVERY == 1:
+        append_line({"heartbeat": True, "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+                     "pid": os.getpid(), "rank": tensor_parallel_rank(), **_watched})
     _active = Record(
         layer_name=runner.layer_name,
         num_tokens=hidden_states.shape[0],

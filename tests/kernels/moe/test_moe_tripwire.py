@@ -91,11 +91,15 @@ def run_block(runner, x, *, topk_ids=None, final_nan_row=None):
     return final
 
 
-def events(directory: Path) -> list[dict]:
+def log_lines(directory: Path) -> list[dict]:
     log = directory / moe_tripwire.LOG_NAME
     if not log.exists():
         return []
     return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def events(directory: Path) -> list[dict]:
+    return [line for line in log_lines(directory) if not line.get("heartbeat")]
 
 
 @pytest.fixture
@@ -106,6 +110,7 @@ def tripwire(tmp_path, monkeypatch):
     monkeypatch.setattr(moe_tripwire, "_warned", False)
     monkeypatch.setattr(moe_tripwire, "_pending", None)
     monkeypatch.setattr(moe_tripwire, "_active", None)
+    monkeypatch.setattr(moe_tripwire, "_watched", {"forwards": 0, "rows": 0})
     return tmp_path
 
 
@@ -138,6 +143,15 @@ def test_clean_block_writes_nothing(tripwire):
     run_block(make_runner(), torch.randn(TOKENS, HIDDEN))
     assert events(tripwire) == []
     assert list(tripwire.glob("*.pt")) == []
+
+
+def test_heartbeat_proves_the_tripwire_watched(tripwire, monkeypatch):
+    monkeypatch.setattr(moe_tripwire, "HEARTBEAT_EVERY", 2)
+    for _ in range(3):
+        run_block(make_runner(), torch.randn(TOKENS, HIDDEN))
+    beats = [line for line in log_lines(tripwire) if line.get("heartbeat")]
+    assert [b["forwards"] for b in beats] == [1, 3]
+    assert beats[-1]["rows"] == 3 * TOKENS
 
 
 def test_nan_input_row_is_deterministic(tripwire):
