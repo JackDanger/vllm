@@ -247,7 +247,7 @@ _ZEROED: dict[int, torch.Tensor] = {}
 
 
 EVENT_CAPACITY = 4096
-EVENT_FIELDS = 5
+EVENT_FIELDS = 4
 _EVENTS: dict[int, torch.Tensor] = {}
 _EVENTS_READ: dict[int, int] = {}
 _CALLS = {"context": None, "index": 0}
@@ -279,9 +279,9 @@ def non_finite_zeroed(device: torch.device) -> tuple[int, int]:
 
 
 def non_finite_events(device: torch.device) -> list[dict[str, int]]:
-    """Zeroing events recorded since the last call: which HC combine call of the forward pass (its
-    position, so the layer), the row and the batch's row count, whether the row is padding, and how
-    many values it lost. Only the first EVENT_CAPACITY events since startup are kept."""
+    """Real-token zeroing events recorded since the last call: which HC combine call of the forward
+    pass (its position, so the layer), the row, the batch's row count and how many values it lost.
+    Padding rows are counted but not recorded. Only the first EVENT_CAPACITY events are kept."""
     index = _device_index(device)
     recorded = min(int(_zeroed_counter(device)[2].item()), EVENT_CAPACITY)
     start = _EVENTS_READ.get(index, 0)
@@ -289,7 +289,7 @@ def non_finite_events(device: torch.device) -> list[dict[str, int]]:
     if recorded <= start:
         return []
     rows = _event_ring(device).view(EVENT_CAPACITY, EVENT_FIELDS)[start:recorded].tolist()
-    return [dict(zip(("call", "row", "rows", "padding", "bad"), r)) for r in rows]
+    return [dict(zip(("call", "row", "rows", "bad"), r)) for r in rows]
 
 
 def _call_index() -> int:
@@ -328,14 +328,14 @@ def _zero_non_finite(x, zeroed_ptr, slots_ptr, events_ptr, call, rows, row, coun
             if HAS_SLOTS:
                 padding = (tl.load(slots_ptr + row) < 0).to(tl.int32)
             tl.atomic_add(zeroed_ptr + padding, bad)
-            slot = tl.atomic_add(zeroed_ptr + 2, 1)
-            if slot < EVENT_CAPACITY:
-                base = events_ptr + slot * EVENT_FIELDS
-                tl.store(base, call)
-                tl.store(base + 1, row)
-                tl.store(base + 2, rows)
-                tl.store(base + 3, padding)
-                tl.store(base + 4, bad.to(tl.int32))
+            if padding == 0:
+                slot = tl.atomic_add(zeroed_ptr + 2, 1)
+                if slot < EVENT_CAPACITY:
+                    base = events_ptr + slot * EVENT_FIELDS
+                    tl.store(base, call)
+                    tl.store(base + 1, row)
+                    tl.store(base + 2, rows)
+                    tl.store(base + 3, bad.to(tl.int32))
     return tl.where(finite, x, 0.0)
 
 
