@@ -246,18 +246,61 @@ def _hc_up_gate_mix_fake(lora: torch.Tensor, w_up: torch.Tensor, xn: torch.Tenso
 _ZEROED: dict[int, torch.Tensor] = {}
 
 
+EVENT_CAPACITY = 4096
+EVENT_FIELDS = 5
+_EVENTS: dict[int, torch.Tensor] = {}
+_EVENTS_READ: dict[int, int] = {}
+_CALLS = {"context": None, "index": 0}
+
+
+def _device_index(device: torch.device) -> int:
+    return device.index if device.index is not None else torch.cuda.current_device()
+
+
 def _zeroed_counter(device: torch.device) -> torch.Tensor:
-    index = device.index if device.index is not None else torch.cuda.current_device()
+    index = _device_index(device)
     if index not in _ZEROED:
-        _ZEROED[index] = torch.zeros(2, dtype=torch.int64, device=device)
+        _ZEROED[index] = torch.zeros(3, dtype=torch.int64, device=device)
     return _ZEROED[index]
+
+
+def _event_ring(device: torch.device) -> torch.Tensor:
+    index = _device_index(device)
+    if index not in _EVENTS:
+        _EVENTS[index] = torch.zeros(EVENT_CAPACITY * EVENT_FIELDS, dtype=torch.int32, device=device)
+    return _EVENTS[index]
 
 
 def non_finite_zeroed(device: torch.device) -> tuple[int, int]:
     """Block-output values the HC combine kernels have zeroed on this device since startup, as
     (in real token rows, in padding rows); a row is padding when its KV slot is PAD_SLOT_ID."""
-    real, padding = _zeroed_counter(device).tolist()
+    real, padding, _ = _zeroed_counter(device).tolist()
     return real, padding
+
+
+def non_finite_events(device: torch.device) -> list[dict[str, int]]:
+    """Zeroing events recorded since the last call: which HC combine call of the forward pass (its
+    position, so the layer), the row and the batch's row count, whether the row is padding, and how
+    many values it lost. Only the first EVENT_CAPACITY events since startup are kept."""
+    index = _device_index(device)
+    recorded = min(int(_zeroed_counter(device)[2].item()), EVENT_CAPACITY)
+    start = _EVENTS_READ.get(index, 0)
+    _EVENTS_READ[index] = recorded
+    if recorded <= start:
+        return []
+    rows = _event_ring(device).view(EVENT_CAPACITY, EVENT_FIELDS)[start:recorded].tolist()
+    return [dict(zip(("call", "row", "rows", "padding", "bad"), r)) for r in rows]
+
+
+def _call_index() -> int:
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    context = get_forward_context() if is_forward_context_available() else None
+    if context is not _CALLS["context"]:
+        _CALLS["context"] = context
+        _CALLS["index"] = 0
+    _CALLS["index"] += 1
+    return _CALLS["index"]
 
 
 def _token_slots(rows: int) -> torch.Tensor | None:
@@ -275,7 +318,8 @@ def _token_slots(rows: int) -> torch.Tensor | None:
 
 
 @triton.jit
-def _zero_non_finite(x, zeroed_ptr, slots_ptr, row, count, HAS_SLOTS: tl.constexpr):
+def _zero_non_finite(x, zeroed_ptr, slots_ptr, events_ptr, call, rows, row, count, HAS_SLOTS: tl.constexpr,
+                     EVENT_CAPACITY: tl.constexpr, EVENT_FIELDS: tl.constexpr):
     finite = (x == x) & (tl.abs(x) < float("inf"))
     if count:
         bad = tl.sum(tl.reshape((~finite).to(tl.int64), (x.numel,)), axis=0)
@@ -284,6 +328,14 @@ def _zero_non_finite(x, zeroed_ptr, slots_ptr, row, count, HAS_SLOTS: tl.constex
             if HAS_SLOTS:
                 padding = (tl.load(slots_ptr + row) < 0).to(tl.int32)
             tl.atomic_add(zeroed_ptr + padding, bad)
+            slot = tl.atomic_add(zeroed_ptr + 2, 1)
+            if slot < EVENT_CAPACITY:
+                base = events_ptr + slot * EVENT_FIELDS
+                tl.store(base, call)
+                tl.store(base + 1, row)
+                tl.store(base + 2, rows)
+                tl.store(base + 3, padding)
+                tl.store(base + 4, bad.to(tl.int32))
     return tl.where(finite, x, 0.0)
 
 
@@ -291,6 +343,9 @@ def _zero_non_finite(x, zeroed_ptr, slots_ptr, row, count, HAS_SLOTS: tl.constex
 def _hc_combine_kernel(
     zeroed_ptr,
     slots_ptr,
+    events_ptr,
+    call,
+    rows,
     block_ptr,
     res_ptr,
     inj_ptr,
@@ -304,6 +359,8 @@ def _hc_combine_kernel(
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
     HAS_SLOTS: tl.constexpr,
+    EVENT_CAPACITY: tl.constexpr,
+    EVENT_FIELDS: tl.constexpr,
 ) -> None:
     HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
 
@@ -322,7 +379,8 @@ def _hc_combine_kernel(
 
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
-    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, row, True, HAS_SLOTS)
+    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, events_ptr, call, rows, row, True,
+                             HAS_SLOTS, EVENT_CAPACITY, EVENT_FIELDS)
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
 
     # Keeping HC as a broadcast dimension is faster here than four separate
@@ -357,6 +415,9 @@ def _hc_combine(
     _hc_combine_kernel[(N, triton.cdiv(hc_dim, BLOCK_SIZE))](
         zeroed,
         zeroed if slots is None else slots,
+        _event_ring(block_output.device),
+        _call_index(),
+        N,
         block_output,
         residual,
         injection_logits,
@@ -370,6 +431,8 @@ def _hc_combine(
         BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
         HAS_SLOTS=slots is not None,
+        EVENT_CAPACITY=EVENT_CAPACITY,
+        EVENT_FIELDS=EVENT_FIELDS,
     )
     return out
 
@@ -378,6 +441,9 @@ def _hc_combine(
 def _hc_combine_norm_kernel(
     zeroed_ptr,
     slots_ptr,
+    events_ptr,
+    call,
+    rows,
     block_ptr,
     res_ptr,
     inj_ptr,
@@ -396,6 +462,8 @@ def _hc_combine_norm_kernel(
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
     HAS_SLOTS: tl.constexpr,
+    EVENT_CAPACITY: tl.constexpr,
+    EVENT_FIELDS: tl.constexpr,
 ) -> None:
     HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
     NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
@@ -421,7 +489,8 @@ def _hc_combine_norm_kernel(
     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
     inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
-    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, row, stream == 0, HAS_SLOTS)
+    block = _zero_non_finite(block.to(tl.float32), zeroed_ptr, slots_ptr, events_ptr, call, rows, row,
+                             stream == 0, HAS_SLOTS, EVENT_CAPACITY, EVENT_FIELDS)
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
     inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
     # Round the materialized combine result before normalization. This matches
@@ -473,6 +542,9 @@ def _hc_combine_norm(
     _hc_combine_norm_kernel[(N, hc_count)](
         zeroed,
         zeroed if slots is None else slots,
+        _event_ring(block_output.device),
+        _call_index(),
+        N,
         block_output,
         residual,
         injection_logits,
@@ -491,6 +563,8 @@ def _hc_combine_norm(
         BLOCK_SIZE=BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
         HAS_SLOTS=slots is not None,
+        EVENT_CAPACITY=EVENT_CAPACITY,
+        EVENT_FIELDS=EVENT_FIELDS,
     )
     return out, y
 

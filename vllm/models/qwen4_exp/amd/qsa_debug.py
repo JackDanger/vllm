@@ -57,11 +57,12 @@ def report_gdn(layer_name, core_attn_out, num_actual_tokens, num_prefill_tokens)
         return
     from vllm.distributed.device_communicators.gfx906_host_all_reduce import checksum_retries
 
-    from .ops.hc import non_finite_zeroed
+    from .ops.hc import non_finite_events, non_finite_zeroed
 
     o_max, o_bad = _stats(core_attn_out[:num_actual_tokens])
     zeroed_real, zeroed_padding = non_finite_zeroed(core_attn_out.device)
     logger.warning("GDNDBG %s %s", layer_name, json.dumps(
         {"tokens": num_actual_tokens, "prefill_tokens": num_prefill_tokens, "o_max": o_max, "o_bad": o_bad,
          "hc_zeroed": zeroed_real, "hc_zeroed_padding": zeroed_padding,
+         "hc_events": non_finite_events(core_attn_out.device),
          "ar_retries": checksum_retries(core_attn_out.device)}))
