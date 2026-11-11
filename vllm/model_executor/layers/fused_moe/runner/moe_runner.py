@@ -21,6 +21,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import moe_tripwire
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -626,6 +627,8 @@ class MoERunner(MoERunnerInterface):
                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
                 input_ids=input_ids,
             )
+            if moe_tripwire.ENABLED:
+                moe_tripwire.observe_topk(topk_weights, topk_ids)
 
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
@@ -784,6 +787,8 @@ class MoERunner(MoERunnerInterface):
         result = self._maybe_reduce_final_output(
             result, og_hidden_dim_post_xform, fused_output_is_reduced
         )
+        if moe_tripwire.ENABLED:
+            torch.ops.vllm.moe_tripwire_post_reduce(result)
 
         return self._maybe_add_zero_expert_output(result)
 
@@ -882,6 +887,8 @@ class MoERunner(MoERunnerInterface):
         """
         # TODO(bnell): this can be removed after MK migration is complete.
         self.routed_experts._ensure_moe_quant_config_init()
+        if moe_tripwire.ENABLED:
+            moe_tripwire.begin(self, hidden_states)
 
         # If using multi-stream overlap for shared experts, we must launch it
         # before routed expert dispatch.
@@ -900,6 +907,8 @@ class MoERunner(MoERunnerInterface):
                 router_logits = F.linear(hidden_states, self._combined_gate_weight)
             else:
                 router_logits, _ = self.gate(hidden_states)
+        if moe_tripwire.ENABLED:
+            moe_tripwire.observe_router_logits(router_logits)
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once
@@ -917,6 +926,8 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
                 shared_experts_overlapping=shared_experts_overlapping,
             )
+            if moe_tripwire.ENABLED:
+                moe_tripwire.finish(shared_output, hidden_states)
 
             return self._maybe_combine(
                 shared_output,
