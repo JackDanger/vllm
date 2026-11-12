@@ -27,6 +27,10 @@ from vllm.model_executor.layers.fused_moe.gfx906_moe_decode import (
     decode_experts,
     decode_experts_apply,
 )
+from vllm.model_executor.layers.fused_moe.gfx906_moe_prefill import (
+    prefill_experts,
+    prefill_experts_apply,
+)
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
@@ -1760,12 +1764,18 @@ def fused_experts_impl(
         and gemm1_alpha is None
         and gemm1_beta is None
         and gemm1_clamp_limit is None
-        and decode_experts_apply(M * top_k_num, block_shape[1], K, N // 2)
     ):
-        return decode_experts(
-            hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, topk_weights, topk_ids,
-            apply_router_weight_on_input, block_shape[1],
-        )
+        if decode_experts_apply(M * top_k_num, block_shape[1], K, N // 2):
+            return decode_experts(
+                hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, topk_weights, topk_ids,
+                apply_router_weight_on_input, block_shape[1],
+            )
+        if not apply_router_weight_on_input and prefill_experts_apply(
+            block_shape[1], hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp
+        ):
+            return prefill_experts(
+                hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, topk_weights, topk_ids
+            )
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,

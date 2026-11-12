@@ -11,6 +11,10 @@ from vllm.model_executor.layers.fused_moe.gfx906_moe_decode import (
     decode_experts_fp16,
     decode_experts_fp16_apply,
 )
+from vllm.model_executor.layers.fused_moe.gfx906_moe_prefill import (
+    prefill_experts,
+    prefill_experts_apply,
+)
 from vllm.platforms.rocm import on_gfx906
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.activation import (
@@ -719,16 +723,22 @@ class TritonWNA16Experts(TritonExperts):
             and activation == MoEActivation.SILU
             and self.activation_config.clamp_limit is None
             and self.block_shape is not None
-            and decode_experts_apply(
-                num_tokens * top_k_num, self.block_shape[1], w2.size(1), w1.size(1) // 2
-            )
         ):
-            decode_experts(
-                hidden_states, w1, w2, self.w1_scale, self.w2_scale,
-                self.quant_config.w1_zp, self.quant_config.w2_zp, topk_weights, topk_ids,
-                apply_router_weight_on_input, self.block_shape[1], out=output,
-            )
-            return
+            w1_zp, w2_zp = self.quant_config.w1_zp, self.quant_config.w2_zp
+            group_size = self.block_shape[1]
+            if decode_experts_apply(num_tokens * top_k_num, group_size, w2.size(1), w1.size(1) // 2):
+                decode_experts(
+                    hidden_states, w1, w2, self.w1_scale, self.w2_scale, w1_zp, w2_zp, topk_weights,
+                    topk_ids, apply_router_weight_on_input, group_size, out=output,
+                )
+                return
+            if prefill_experts_apply(group_size, hidden_states, w1, w2, self.w1_scale, self.w2_scale,
+                                     w1_zp, w2_zp):
+                prefill_experts(
+                    hidden_states, w1, w2, self.w1_scale, self.w2_scale, w1_zp, w2_zp, topk_weights,
+                    topk_ids, out=output,
+                )
+                return
 
         config = try_get_optimal_moe_config(
             w1.size(),
