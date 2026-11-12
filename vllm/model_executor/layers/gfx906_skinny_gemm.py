@@ -2,15 +2,21 @@
 
 rocBLAS serves an fp16 GEMM with up to a few dozen activation rows on gfx906 at about 5% of HBM
 bandwidth (a 4096x2560 weight takes ~460 us at 1-16 rows against ~26 us at bandwidth), and decode
-issues one per dense projection per layer. The dot2 kernel streams each weight tile once for all
-rows and multiplies fp16 pairs with `v_dot2_f32_f16` into fp32 lanes that are reduced once at the
-end, so past a few rows it is bounded by that instruction rather than by the conversions and
-per-step reductions of an fp32 broadcast. Short-K weights past 16 rows, and large weights past 32
-rows, go to a tiled `tl.dot` kernel instead, with launch shapes swept per shape class; both beat
-rocBLAS up to the 64-row decode ceiling.
+issues one per dense projection per layer. Three kernels share the work, each (shape, rows) routed to
+whichever measured fastest:
+
+- the register-tiled dot2 kernel (Gluon) gives every lane a TN x TM block of outputs and a strip of
+  K split across WK lanes, multiplies fp16 pairs with `v_dot2_f32_f16`, and addresses the weight
+  and activations with buffer loads, so its inner loop is loads and dot2 with no address arithmetic;
+- the broadcast dot2 kernel streams each weight tile once for all rows, the fastest at one or two;
+- a tiled `tl.dot` kernel, for the shapes neither dot2 kernel wins.
 """
 
 import torch
+
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language.amd import cdna3
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
@@ -55,6 +61,58 @@ def _dot2_gemm_kernel(
              mask=n_mask[:, None] & m_mask[None, :])
 
 
+@gluon.jit
+def _gl_dot2(a, b, c):
+    return gl.inline_asm_elementwise("v_dot2_f32_f16 $0, $1, $2, $3", "=v,v,v,v", [a, b, c],
+                                     dtype=gl.float32, is_pure=True, pack=1)
+
+
+@gluon.jit
+def _register_tiled_kernel(
+    x_ptr, w_ptr, b_ptr, y_ptr, M, N, K2, stride_xm2, stride_wn2, stride_ym,
+    HAS_BIAS: gl.constexpr, TN: gl.constexpr, TM: gl.constexpr, WN: gl.constexpr, WM: gl.constexpr,
+    WK: gl.constexpr, UNROLL: gl.constexpr, WARPS_K: gl.constexpr,
+):
+    NW: gl.constexpr = gl.num_warps()
+    L3: gl.constexpr = gl.BlockedLayout([TN, TM, 1], [WN, WM, WK], [NW // WARPS_K, 1, WARPS_K], [2, 1, 0])
+    LW: gl.constexpr = gl.SliceLayout(1, L3)
+    LX: gl.constexpr = gl.SliceLayout(0, L3)
+    LY: gl.constexpr = gl.SliceLayout(2, L3)
+    BLOCK_N: gl.constexpr = TN * WN * (NW // WARPS_K)
+    KT: gl.constexpr = WK * WARPS_K
+    ROWS: gl.constexpr = TM * WM
+    STEP: gl.constexpr = KT * UNROLL
+
+    n = gl.program_id(0) * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, LW))
+    kw = gl.arange(0, KT, layout=gl.SliceLayout(0, LW))
+    m = gl.arange(0, ROWS, layout=gl.SliceLayout(1, LX))
+    kx = gl.arange(0, KT, layout=gl.SliceLayout(0, LX))
+    w32 = w_ptr.to(gl.pointer_type(gl.int32))
+    x32 = x_ptr.to(gl.pointer_type(gl.int32))
+    w_off = gl.expand_dims(gl.minimum(n, N - 1) * stride_wn2, 1) + gl.expand_dims(kw, 0)
+    x_off = gl.expand_dims(gl.minimum(m, M - 1) * stride_xm2, 1) + gl.expand_dims(kx, 0)
+
+    acc = gl.zeros((BLOCK_N, ROWS, KT), gl.float32, L3)
+    k_full = (K2 // STEP) * STEP
+    for k0 in range(0, k_full, STEP):
+        for u in gl.static_range(UNROLL):
+            w = cdna3.buffer_load(w32 + (k0 + u * KT), w_off)
+            x = cdna3.buffer_load(x32 + (k0 + u * KT), x_off)
+            acc = _gl_dot2(gl.expand_dims(w, 1), gl.expand_dims(x, 0), acc)
+    for k0 in range(k_full, K2, KT):
+        w = gl.load(w32 + (w_off + k0), mask=gl.expand_dims(kw + k0 < K2, 0), other=0)
+        x = gl.load(x32 + (x_off + k0), mask=gl.expand_dims(kx + k0 < K2, 0), other=0)
+        acc = _gl_dot2(gl.expand_dims(w, 1), gl.expand_dims(x, 0), acc)
+
+    out = gl.sum(acc, axis=2)
+    n_y = gl.program_id(0) * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, LY))
+    m_y = gl.arange(0, ROWS, layout=gl.SliceLayout(0, LY))
+    if HAS_BIAS:
+        out += gl.expand_dims(gl.load(b_ptr + n_y, mask=n_y < N, other=0.0).to(gl.float32), 1)
+    gl.store(y_ptr + gl.expand_dims(m_y, 0) * stride_ym + gl.expand_dims(n_y, 1),
+             out.to(y_ptr.dtype.element_ty), mask=gl.expand_dims(n_y < N, 1) & gl.expand_dims(m_y < M, 0))
+
+
 @triton.jit
 def _small_m_gemm_kernel(
     x_ptr, w_ptr, b_ptr, y_ptr, M, N, K, stride_xm, stride_wn, stride_ym,
@@ -74,6 +132,42 @@ def _small_m_gemm_kernel(
         acc += tl.load(b_ptr + n, mask=n < N, other=0.0).to(tl.float32)[None, :]
     tl.store(y_ptr + m[:, None] * stride_ym + n[None, :], acc.to(y_ptr.dtype.element_ty),
              mask=(m[:, None] < M) & (n[None, :] < N))
+
+
+REGISTER_TILED: dict[tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int, int]]] = {
+    (1, 2560): {2: (2, 2, 1, 1, 64, 2, 8, 8), 4: (2, 4, 1, 1, 64, 1, 8, 8), 8: (1, 8, 1, 1, 64, 2, 8, 8), 16: (1, 8, 1, 2, 32, 1, 8, 8), 32: (1, 32, 1, 1, 64, 1, 4, 4), 64: (1, 64, 1, 1, 64, 1, 4, 4)},
+    (24, 2560): {2: (2, 2, 1, 1, 64, 2, 8, 8), 4: (2, 4, 1, 1, 64, 1, 8, 8), 8: (1, 8, 1, 1, 64, 2, 8, 8), 16: (1, 16, 1, 1, 64, 1, 4, 4), 32: (1, 32, 1, 1, 64, 1, 4, 4), 64: (1, 64, 1, 1, 64, 1, 4, 4)},
+    (320, 2560): {2: (2, 2, 1, 1, 64, 1, 4, 4), 4: (2, 4, 1, 1, 64, 1, 4, 4), 8: (2, 8, 1, 1, 64, 1, 4, 4), 16: (2, 8, 1, 2, 32, 1, 4, 4), 32: (4, 8, 1, 4, 16, 2, 4, 8), 64: (8, 8, 1, 8, 8, 1, 8, 8)},
+    (336, 10240): {2: (2, 2, 1, 1, 64, 2, 8, 8), 4: (4, 4, 1, 1, 64, 2, 8, 8), 8: (8, 8, 1, 1, 64, 2, 4, 4), 16: (2, 8, 2, 2, 16, 2, 4, 8), 32: (8, 8, 1, 4, 16, 2, 8, 8), 64: (8, 8, 1, 8, 8, 2, 8, 8)},
+    (512, 2560): {2: (2, 2, 1, 1, 64, 1, 4, 4), 4: (2, 4, 1, 1, 64, 1, 4, 4), 8: (2, 4, 1, 2, 32, 2, 4, 4), 16: (2, 4, 1, 4, 16, 2, 4, 8), 32: (4, 16, 2, 2, 16, 2, 2, 4), 64: (4, 16, 1, 4, 16, 2, 1, 1)},
+    (640, 2560): {2: (2, 2, 2, 1, 32, 2, 4, 4), 4: (2, 4, 1, 1, 64, 1, 4, 4), 8: (4, 2, 1, 4, 16, 1, 8, 8), 16: (2, 4, 1, 4, 16, 2, 4, 4), 32: (4, 16, 2, 2, 16, 2, 2, 4)},
+    (2560, 160): {2: (2, 2, 4, 1, 16, 2, 1, 1), 4: (2, 4, 2, 1, 32, 1, 1, 4), 8: (2, 4, 2, 2, 16, 1, 1, 4), 16: (2, 4, 1, 4, 16, 1, 1, 4), 32: (4, 8, 2, 4, 8, 2, 1, 1)},
+    (2560, 1536): {2: (2, 2, 1, 1, 64, 2, 2, 4), 4: (4, 4, 1, 1, 64, 1, 4, 4), 8: (2, 4, 1, 2, 32, 2, 1, 1), 16: (4, 8, 1, 2, 32, 2, 1, 2), 32: (4, 8, 1, 4, 16, 1, 1, 2)},
+    (2560, 2560): {8: (8, 4, 1, 2, 32, 2, 1, 1), 16: (8, 4, 1, 4, 16, 2, 1, 1), 32: (8, 4, 1, 8, 8, 2, 1, 2)},
+    (3584, 2560): {8: (8, 4, 1, 2, 32, 2, 1, 1), 16: (8, 4, 1, 4, 16, 2, 1, 1), 32: (8, 4, 1, 8, 8, 2, 1, 1)},
+    (4096, 2560): {8: (4, 8, 2, 1, 32, 2, 1, 1), 16: (4, 8, 1, 2, 32, 2, 1, 4), 32: (4, 8, 2, 4, 8, 1, 1, 2)},
+    (10240, 320): {2: (2, 2, 4, 1, 16, 2, 1, 2), 4: (4, 2, 2, 2, 16, 2, 1, 2), 8: (4, 8, 8, 1, 8, 2, 1, 2), 16: (2, 16, 8, 1, 8, 1, 1, 4)},
+    (10240, 2560): {16: (4, 8, 2, 2, 16, 2, 1, 4)},
+    (62080, 2560): {16: (8, 4, 1, 4, 16, 1, 1, 4), 32: (8, 8, 2, 4, 8, 2, 1, 2)},
+}
+
+
+def _register_tiled_shape(m: int, n: int, k: int) -> tuple[int, int, int, int, int, int, int, int] | None:
+    by_rows = REGISTER_TILED.get((n, k))
+    return by_rows.get(triton.next_power_of_2(m)) if by_rows else None
+
+
+def _register_tiled_gemm(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, y: torch.Tensor,
+                         shape: tuple[int, int, int, int, int, int, int, int]):
+    m, k = x2.shape
+    n = weight.size(0)
+    tn, tm, wn, wm, wk, unroll, warps_k, num_warps = shape
+    _register_tiled_kernel[(triton.cdiv(n, tn * wn * (num_warps // warps_k)),)](
+        x2, weight, bias if bias is not None else weight, y, m, n, k // 2,
+        x2.stride(0) // 2, weight.stride(0) // 2, y.stride(0),
+        HAS_BIAS=bias is not None, TN=tn, TM=tm, WN=wn, WM=wm, WK=wk, UNROLL=unroll, WARPS_K=warps_k,
+        num_warps=num_warps,
+    )
 
 
 def _tiled_shape(m: int, n: int, k: int) -> tuple[int, int, int, int] | None:
@@ -141,6 +235,10 @@ def skinny_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
         x2 = x2.contiguous()
     m = x2.shape[0]
     y = torch.empty(m, n, dtype=x.dtype, device=x.device)
+    register_tiled = _register_tiled_shape(m, n, k)
+    if register_tiled is not None:
+        _register_tiled_gemm(x2, weight, bias, y, register_tiled)
+        return y.reshape(*x.shape[:-1], n)
     tiled = _tiled_shape(m, n, k)
     if tiled is not None:
         _tiled_gemm(x2, weight, bias, y, tiled)
