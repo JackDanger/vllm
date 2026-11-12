@@ -43,6 +43,30 @@ from ..common.ple import (
 )
 
 
+def _prefill_spans(query_lens: list[int], num_requests: int, num_tokens: int,
+                   max_len: int) -> list[tuple[int, int, int, int, int]]:
+    """Split consecutive prefills so each span, padded to its longest request, fits in the batch's tokens.
+
+    The packed short-conv buffers hold (requests x longest request) rows, so one long chunk beside many
+    short ones would otherwise pad to many times the batch's token count, which the profile run (one
+    request) never measures. Each span is (first request, end request, first token, end token, longest).
+    Without per-request lengths the whole batch is one span, as before.
+    """
+    if len(query_lens) != num_requests or sum(query_lens) != num_tokens:
+        return [(0, num_requests, 0, num_tokens, max_len)]
+    spans = []
+    first, start, longest = 0, 0, 0
+    for index, length in enumerate(query_lens):
+        widest = max(longest, length)
+        if index > first and (index - first + 1) * widest > num_tokens:
+            end = start + sum(query_lens[first:index])
+            spans.append((first, index, start, end, longest))
+            first, start, widest = index, end, length
+        longest = widest
+    spans.append((first, len(query_lens), start, num_tokens, longest))
+    return spans
+
+
 class Qwen4ExpPLEGroupedNorm(nn.Module):
     def __init__(
         self,
@@ -691,16 +715,40 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             )
         if num_prefills == 0 or x_p.numel() == 0:
             return output
-        lengths = q_starts[1:] - q_starts[:-1]
-        # Use the CPU-computed packing width from the metadata builder instead
-        # of synchronizing on lengths.max().
-        max_len = metadata.max_prefill_query_len
-        if max_len <= 0:
+        if metadata.max_prefill_query_len <= 0:
             return output
+        for first, end, token_start, token_end, max_len in _prefill_spans(
+                list(metadata.prefill_query_lens_cpu), num_prefills, x_p.shape[0],
+                metadata.max_prefill_query_len):
+            self._short_conv_dilated_prefill_group(
+                x_p=x_p[token_start:token_end],
+                output=output[token_start:token_end],
+                q_starts=q_starts[first : end + 1] - token_start,
+                max_len=max_len,
+                conv_state=conv_state,
+                conv_weights=conv_weights,
+                state_indices_tensor_p=state_indices_tensor_p[first:end],
+                has_initial_states_p=has_initial_states_p[first:end],
+            )
+        return output
+
+    def _short_conv_dilated_prefill_group(
+        self,
+        x_p: torch.Tensor,
+        output: torch.Tensor,
+        q_starts: torch.Tensor,
+        max_len: int,
+        conv_state: torch.Tensor,
+        conv_weights: torch.Tensor,
+        state_indices_tensor_p: torch.Tensor,
+        has_initial_states_p: torch.Tensor,
+    ) -> None:
+        num_prefills = q_starts.numel() - 1
+        lengths = q_starts[1:] - q_starts[:-1]
 
         hidden_size = x_p.shape[1]
         positions = torch.arange(
-            num_prefill_tokens, device=x_p.device, dtype=torch.int64
+            x_p.shape[0], device=x_p.device, dtype=torch.int64
         )
         req_indices = torch.searchsorted(q_starts[1:], positions, right=True)
         col_indices = positions - q_starts[req_indices]
@@ -779,7 +827,6 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             )
             existing_state[..., : self.conv_state_len] = safe_next_state
             conv_state.index_copy_(0, state_indices, existing_state)
-        return output
 
     def _short_conv_dilated_spec_batched(
         self,
