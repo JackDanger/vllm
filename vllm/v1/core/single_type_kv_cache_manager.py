@@ -117,6 +117,10 @@ class SingleTypeKVCacheManager(ABC):
         # aligned segment (SWA). Initialized lazily by the coordinator after
         # determining the attention groups.
         self.use_eagle = False
+        # Whether some attention group drops its EAGLE/MTP lookahead block on a
+        # hit, so the reconciled hit of a request sharing this prompt ends one
+        # scheduler block short of it. Set by the coordinator.
+        self.attention_drops_eagle_block = False
 
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba "align"); harmlessly empty elsewhere.
@@ -456,22 +460,16 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens: The total number of tokens that need to be cached
                 (including tokens that are already cached).
             retention_interval: Sparse local-checkpoint granularity. ``None``
-                keeps dense checkpointing; ``0`` keeps only the latest replay
-                boundary; a positive multiple of ``scheduler_block_size`` keeps
-                a tail once per that-sized segment. Only SWA acts on it.
+                keeps dense checkpointing; ``0`` keeps only the
+                ``reachable_boundaries``; a positive multiple of
+                ``scheduler_block_size`` also keeps a tail once per that-sized
+                segment. Only sliding-window and Mamba managers act on it.
         """
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
         num_full_blocks = num_tokens // self.block_size
 
         if num_cached_blocks >= num_full_blocks:
             return
-
-        # Token boundaries whose reachable tail must be retained under sparse
-        # retention: the replay boundary (``num_prompt - 1``, capped by
-        # ``get_computed_blocks``) and any detected shared-prefix junction.
-        reachable_boundaries = [request.num_prompt_tokens - 1]
-        if request.shared_prefix_boundary:
-            reachable_boundaries.append(request.shared_prefix_boundary)
 
         block_mask = self.reachable_block_mask(
             start_block=num_cached_blocks,
@@ -480,7 +478,7 @@ class SingleTypeKVCacheManager(ABC):
             kv_cache_spec=self.kv_cache_spec,
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
-            reachable_boundaries=reachable_boundaries,
+            reachable_boundaries=self.reachable_boundaries(request),
             dcp_world_size=self.dcp_world_size,
         )
         self.block_pool.cache_full_blocks(
@@ -494,6 +492,17 @@ class SingleTypeKVCacheManager(ABC):
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks
+
+    def reachable_boundaries(self, request: Request) -> list[int]:
+        """Token positions whose state sparse retention must keep.
+
+        The replay boundary (``num_prompt - 1``, capped by
+        ``get_computed_blocks``) and any detected shared-prefix junction.
+        """
+        boundaries = [request.num_prompt_tokens - 1]
+        if request.shared_prefix_boundary:
+            boundaries.append(request.shared_prefix_boundary)
+        return boundaries
 
     @classmethod
     def reachable_block_mask(
@@ -1514,9 +1523,10 @@ class MambaManager(SingleTypeKVCacheManager):
           ``0``    -> keep only the ``reachable_boundaries`` states
           ``> 0``  -> keep one state per ``retention_interval``-sized segment
 
-        ``reachable_boundaries`` are proven reuse points (the replay boundary and
-        any cross-request shared-prefix junction, Marconi-style APC); their
-        boundary state is always kept so sparse retention does not defeat reuse.
+        ``reachable_boundaries`` are proven reuse points (the replay boundary,
+        any cross-request shared-prefix junction, Marconi-style APC, and the
+        boundary an EAGLE successor lands on); their boundary state is always
+        kept so sparse retention does not defeat reuse.
         """
         if retention_interval is None or alignment_tokens is None:
             # Dense caching (default) or no alignment constraint imposed.
@@ -1541,10 +1551,9 @@ class MambaManager(SingleTypeKVCacheManager):
             for i in range(first_boundary - start_block, len(mask), per_segment):
                 mask[i] = True
 
-        # (2) Reachable-boundary states: the replay boundary (``num_prompt - 1``,
-        # capped by ``get_computed_blocks``) and any shared-prefix junction, both
-        # of which segments would otherwise skip under sparse retention. A Mamba
-        # hit needs exactly the single state block ending on the boundary.
+        # (2) Reachable-boundary states (see ``reachable_boundaries``), which
+        # segments would otherwise skip under sparse retention. A Mamba hit
+        # needs exactly the single state block ending on the boundary.
         for boundary_tokens in reachable_boundaries:
             aligned = boundary_tokens // alignment_tokens * alignment_tokens
             boundary_block = aligned // block_size - 1
@@ -1582,6 +1591,20 @@ class MambaManager(SingleTypeKVCacheManager):
                 if blocks[last_state_block_idx] != self._null_block:
                     self.block_pool.free_blocks([blocks[last_state_block_idx]])
                     blocks[last_state_block_idx] = self._null_block
+
+    def reachable_boundaries(self, request: Request) -> list[int]:
+        """Also keep the state a request sharing this prompt hits under EAGLE.
+
+        Its attention lookup drops the last matched block, so the reconciled
+        hit ends one scheduler block before this prompt's last full block,
+        where ``Scheduler._mamba_block_aligned_split`` already ends a chunk.
+        Without it a successor misses and only the request after it hits,
+        through the junction the successor pinned.
+        """
+        boundaries = super().reachable_boundaries(request)
+        if self.attention_drops_eagle_block:
+            boundaries.append(request.num_prompt_tokens - self.scheduler_block_size)
+        return boundaries
 
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
         """

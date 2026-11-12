@@ -39,20 +39,27 @@ MAMBA_GROUP_ID = 1
 
 def _make_hybrid_kv_cache_manager(
     num_prefill_checkpoint_blocks: int = 0,
+    retention_interval: int | None = None,
+    attn_block_size: int = ATTN_BLOCK_SIZE,
+    flag_draft_group: bool = False,
 ) -> KVCacheManager:
+    attention = FullAttentionSpec(
+        block_size=attn_block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    draft_groups = (
+        [KVCacheGroupSpec(["draft_layer"], attention, is_eagle_group=True)]
+        if flag_draft_group
+        else []
+    )
     config = KVCacheConfig(
         num_blocks=10000,
         kv_cache_tensors=[],
+        prefix_cache_retention_interval=retention_interval,
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["full_layer"],
-                FullAttentionSpec(
-                    block_size=ATTN_BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
+            KVCacheGroupSpec(["full_layer"], attention),
             KVCacheGroupSpec(
                 ["mamba_layer"],
                 MambaSpec(
@@ -64,13 +71,14 @@ def _make_hybrid_kv_cache_manager(
                     num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
                 ),
             ),
+            *draft_groups,
         ],
     )
     return KVCacheManager(
         config,
         max_model_len=262144,
         scheduler_block_size=MAMBA_BLOCK_SIZE,
-        hash_block_size=ATTN_BLOCK_SIZE,
+        hash_block_size=attn_block_size,
         enable_caching=True,
         use_eagle=True,
     )
@@ -307,3 +315,46 @@ def test_unaligned_resume_never_runs_past_its_block(
             f"intermediate chunk end {end} is neither block-aligned nor the "
             f"partial-tail boundary"
         )
+
+
+@pytest.mark.parametrize("flag_draft_group", [False, True])
+@pytest.mark.parametrize("attn_block_size", [ATTN_BLOCK_SIZE, MAMBA_BLOCK_SIZE])
+@pytest.mark.parametrize(
+    ("prompt_len", "successor_extra"),
+    [(5202, 0), (5202, 50), (5202, 1200), (4800, 30)],
+)
+def test_sparse_retention_keeps_the_state_an_eagle_successor_lands_on(
+    flag_draft_group: bool,
+    attn_block_size: int,
+    prompt_len: int,
+    successor_extra: int,
+) -> None:
+    """The next request in an append-only chain reuses its predecessor.
+
+    The EAGLE lookup drops the last matched attention block, so a successor
+    lands one scheduler block short of the predecessor's last full block. The
+    scheduler already ends a prompt chunk there; sparse retention must keep
+    that state or the successor misses and only the request after it hits,
+    through the junction the successor pinned.
+    """
+    manager = _make_hybrid_kv_cache_manager(
+        retention_interval=0,
+        attn_block_size=attn_block_size,
+        flag_draft_group=flag_draft_group,
+    )
+    (first,) = create_requests(
+        1, num_tokens=prompt_len, block_size=attn_block_size, req_ids=["first"]
+    )
+    (successor,) = create_requests(
+        1,
+        num_tokens=prompt_len + successor_extra,
+        block_size=attn_block_size,
+        req_ids=["successor"],
+    )
+    state_at = _run_chunked_prefill(manager, first, budgets=[prompt_len])
+    assert _count_cached_boundary_states(manager, first, state_at) > 0
+    manager.free(first)
+
+    _, hit, _ = manager.get_computed_blocks(successor)
+
+    assert hit == 2 * MAMBA_BLOCK_SIZE
