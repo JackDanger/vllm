@@ -13,6 +13,8 @@ from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx906
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from . import gfx906_qsa
+
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 
@@ -628,6 +630,9 @@ def qsa_mqa_paged(
     visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if not q.shape[0] or not columns:
         return logits, visible_blocks
+    if on_gfx906() and gfx906_qsa.mqa_applies(q, k_cache):
+        return gfx906_qsa.mqa_scores(q, k_cache, page_table, token_to_req, query_positions, sequence_lengths,
+                                     compress_ratio, logits, visible_blocks, score_divisor)
     splits = min(256, max(16, 1024 // q.shape[0]))
     _qsa_mqa_paged_kernel[(q.shape[0], splits)](
         q,
@@ -859,6 +864,9 @@ def qsa_sparse_paged_attention(
     assert out.stride(2) == 1
     if not q.shape[0]:
         return out
+    if on_gfx906() and gfx906_qsa.sparse_applies(q, k_cache, v_cache):
+        return gfx906_qsa.sparse_prefill_attention(q, k_cache, v_cache, logical_indices, block_table,
+                                                   token_to_req, out)
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
