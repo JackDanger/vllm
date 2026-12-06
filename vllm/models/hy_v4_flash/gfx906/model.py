@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""HYV4 Flash text model on gfx906 (MI50/MI60).
+
+gfx906 has no fp8 and no bf16 matrix hardware, so this backbone runs fp16
+activations with fp32 residual hyper-connection streams, an fp32 head, and its
+own sparse MLA and IndexPool kernels instead of upstream's AITER/fp8 path. Its
+checkpoint loading, Engram hashing and MoE blocks are upstream's.
+"""
+
+from collections.abc import Iterable
+
+import torch
+from torch import nn
+
+from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    make_layers,
+    maybe_prefix,
+)
+from vllm.models.hy_v4_flash.weight_utils import HYV4_MLP_MAPPER, HYV4_WEIGHTS_MAPPER
+from vllm.models.hy_v4_flash.common.engram import FlashNgramHashState
+from vllm.models.hy_v4_flash.common.model import (
+    HYV4FlashForCausalLMMixin,
+    HYV4FlashModelMixin,
+)
+from vllm.sequence import IntermediateTensors
+
+from .attention import HYV4FlashGfx906Attention
+from .engram import Gfx906FlashEngram
+from .hc import HCHead, HCLayer
+from .moe import HYV4FlashFeedForward, HYV4FlashMoE
+
+logger = init_logger(__name__)
+
+
+def normalize_config(config):
+    """Populate the aliases consumed by the shared HYV4 MoE implementation."""
+    config.router_scaling_factor = config.routed_scaling_factor
+    config.num_experts = config.n_routed_experts
+    config.expert_hidden_dim = config.moe_intermediate_size
+    config.num_shared_experts = config.n_shared_experts
+    config.route_norm = config.norm_topk_prob
+    return config
+
+
+class HYV4FlashGfx906DecoderLayer(nn.Module):
+    def __init__(self, config, vllm_config: VllmConfig, prefix: str) -> None:
+        super().__init__()
+        self.layer_idx = int(prefix.rsplit(".", 1)[1])
+        self.act_dtype = torch.get_default_dtype()
+        quant_config = vllm_config.quant_config
+        self.self_attn = HYV4FlashGfx906Attention(
+            vllm_config, config, self.layer_idx, f"{prefix}.self_attn"
+        )
+        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        dense = config.mlp_layer_types[self.layer_idx] == "dense"
+        mlp_cls = HYV4FlashFeedForward if dense else HYV4FlashMoE
+        self.mlp = mlp_cls(config, quant_config, f"{prefix}.mlp")
+        self.block_type = "feedforward" if dense else "moe"
+        self.hc_attn_layer = HCLayer(config, f"{prefix}.hc_attn_layer")
+        self.hc_mlp_layer = HCLayer(config, f"{prefix}.hc_mlp_layer")
+
+    def forward(self, positions: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
+        dtype = self.act_dtype
+        streams = self.hc_attn_layer.prepare_input(streams)
+        x, post = self.hc_attn_layer.pre(streams, dtype)
+        x = self.self_attn(positions, self.input_layernorm(x))
+        streams = HCLayer.post(x, streams, post)
+        x, post = self.hc_mlp_layer.pre(streams, dtype)
+        x = self.mlp(self.post_attention_layernorm(x))
+        return HCLayer.post(x, streams, post)
+
+
+class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config = normalize_config(vllm_config.model_config.hf_text_config)
+        if not config.enable_ihc:
+            raise ValueError("HYV4 Flash on gfx906 requires the iHC residual stream")
+        self.config = config
+        self.vocab_size = config.vocab_size
+        self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers,
+            lambda prefix: HYV4FlashGfx906DecoderLayer(config, vllm_config, prefix),
+            prefix=f"{prefix}.layers",
+        )
+        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.hc_head = HCHead(config, f"{prefix}.hc_head")
+        self.num_redundant_experts = 0
+        self.init_engram(vllm_config, prefix)
+
+    def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
+        from vllm.models.hy_v4_flash.common.engram import loads_dummy_weights
+
+        self.loaded_parts = {}
+        self.engram_hash = None
+        self.local_engram_layer_ids = list(self.config.engram_layer_ids or ())
+        dummy = loads_dummy_weights(vllm_config)
+        if self.local_engram_layer_ids:
+            self.engram_hash = FlashNgramHashState(self.config, dummy=dummy)
+            for layer_id in self.local_engram_layer_ids:
+                engram = Gfx906FlashEngram(
+                    self.config,
+                    self.engram_hash.layout,
+                    layer_id,
+                    f"{prefix}.layers.{layer_id - 1}.engram_layer",
+                )
+                if dummy:
+                    engram.multi_head_embedding.load_dummy()
+                self.layers[layer_id - 1].engram_layer = engram
+        self.token_lookback_depth = (
+            self.config.engram_max_ngram_size - 1 if self.config.engram_layer_ids else 0
+        )
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        if not hasattr(self, "_expert_mapping"):
+            self._expert_mapping = fused_moe_make_expert_params_mapping(
+                self,
+                ckpt_gate_proj_name="gate_proj",
+                ckpt_down_proj_name="down_proj",
+                ckpt_up_proj_name="up_proj",
+                num_experts=self.config.num_experts,
+                num_redundant_experts=0,
+            )
+        return self._expert_mapping
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        lookback_token_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
+        hashes = None
+        if self.engram_hash is not None:
+            hashes = input_ids.new_empty(
+                (
+                    len(self.config.engram_layer_ids),
+                    input_ids.numel(),
+                    self.engram_hash.offsets.shape[1],
+                ),
+                dtype=torch.int32,
+            )
+            self.engram_hash.prepare_hashes_with_output(
+                input_ids,
+                lookback_token_ids,
+                self.layers[0].self_attn.cache.prefix,
+                hashes,
+            )
+        hash_indices = {
+            layer_id - 1: index
+            for index, layer_id in enumerate(self.config.engram_layer_ids or ())
+        }
+        for index, layer in enumerate(self.layers):
+            if index in hash_indices:
+                hidden = layer.hc_attn_layer.prepare_input(hidden)
+                hidden = layer.engram_layer(hidden, hashes[hash_indices[index]])
+            hidden = layer(positions, hidden)
+        hidden = self.hc_head(hidden)
+        return torch.nn.functional.rms_norm(
+            hidden, (hidden.shape[-1],), self.norm.weight.float(), self.norm.variance_epsilon
+        )
+
+    def verify_loaded_parts(self) -> None:
+        for layer_id in self.local_engram_layer_ids:
+            engram = self.layers[layer_id - 1].engram_layer
+            if engram.multi_head_embedding.host is None:
+                raise ValueError(f"Missing Engram table for layer {layer_id}")
+        if self.engram_hash is not None and self.engram_hash.layout.lookup_table is None:
+            raise ValueError("Missing Engram token map")
+
+
+class HYV4FlashGfx906ForCausalLM(HYV4FlashForCausalLMMixin, nn.Module):
+    supports_lora = False
+    supports_pp = False
+    requires_raw_input_tokens = True
+    packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    hf_to_vllm_mapper = HYV4_MLP_MAPPER | WeightsMapper(
+        orig_to_new_substr={".compressed_indexer.": ".indexer."},
+        orig_to_new_prefix={"vit.": None},
+    )
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        if get_pp_group().world_size > 1:
+            raise NotImplementedError("HYV4 Flash on gfx906 does not support PP")
+        config = vllm_config.model_config.hf_text_config
+        self.config = config
+        quant_config = vllm_config.quant_config
+        if quant_config is not None:
+            quant_config.packed_modules_mapping = self.packed_modules_mapping
+        self.model = HYV4FlashGfx906Model(
+            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+        )
+        self.lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            params_dtype=torch.float32,
+            prefix=maybe_prefix(prefix, "lm_head"),
+        )
+        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.init_weight_loading(vllm_config)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids)
+
+    @staticmethod
+    def get_model_state_cls():
+        from .model_state import HYV4FlashModelState
+
+        return HYV4FlashModelState
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.logits_processor(self.lm_head, hidden_states.float())
+
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        return self.model.get_expert_mapping()
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        with self.weight_loading_session():
+            loaded = AutoWeightsLoader(self).load_weights(
+                self._target_weights(weights), mapper=self.hf_to_vllm_mapper
+            )
+            self._loaded_weights.update(loaded)
+            return loaded
+
+
+__all__ = ["HYV4FlashGfx906ForCausalLM", "HYV4_WEIGHTS_MAPPER"]

@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""HYV4 Flash gated sparse MLA on gfx906.
+
+Projections follow the upstream ROCm layer. Attention runs in the absorbed
+latent form: each local head's query is mapped into the 512-wide latent by
+`W_UK`, attends over its selected `[kv_c | k_pe]` cache rows with the learnable
+sink in the softmax denominator, and the latent result is mapped out by `W_UV`.
+Window layers select the last `sliding_window` positions; sparse layers ask
+the IndexPool indexer.
+"""
+
+import torch
+from torch import nn
+
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
+
+from .cache import FlashCache, FlashCacheMetadata
+from .indexer import FlashGfx906Indexer, pack_front
+from .sparse_mla import sparse_mla, write_latent_cache
+
+
+def _plain_rope(parameters: dict) -> dict:
+    """1-D RoPE equivalent to the config's MRoPE for text, where all axes agree."""
+    return {
+        k: v
+        for k, v in parameters.items()
+        if k not in ("mrope_section", "mrope_interleaved")
+    }
+
+
+def window_positions(position: torch.Tensor, window: int, width: int) -> torch.Tensor:
+    columns = torch.arange(width, device=position.device)
+    first = (position - window + 1).clamp_min(0)
+    count = (position + 1).clamp(0, window)
+    return torch.where(columns[None] < count[:, None], first[:, None] + columns, -1)
+
+
+class HYV4FlashGfx906Attention(nn.Module):
+    def __init__(self, vllm_config, config, layer_idx, prefix):
+        super().__init__()
+        self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
+        rope_parameters = _plain_rope(config.rope_for_layer(layer_idx))
+        self.layer_idx = layer_idx
+        self.act_dtype = torch.get_default_dtype()
+        self.q_lora_rank = config.q_lora_rank
+        self.kv_lora_rank = config.kv_lora_rank
+        window = self.is_window_layer
+        self.num_heads = (
+            config.swa_num_attention_heads if window else config.num_attention_heads
+        )
+        tp = get_tensor_model_parallel_world_size()
+        self.num_local_heads = self.num_heads // tp
+        self.qk_nope_head_dim = (
+            config.swa_qk_nope_head_dim if window else config.qk_nope_head_dim
+        )
+        self.qk_rope_head_dim = (
+            config.swa_qk_rope_head_dim if window else config.qk_rope_head_dim
+        )
+        self.v_head_dim = config.swa_v_head_dim if window else config.v_head_dim
+        self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.scaling = self.qk_head_dim**-0.5
+        self.sliding_window = config.sliding_window
+        self.topk_width = config.index_topk
+        if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
+            raise ValueError("Flash sparse MLA requires latent512 + rotary64 KV")
+        quant = vllm_config.quant_config
+        self.q_a_proj = ReplicatedLinear(
+            config.hidden_size,
+            self.q_lora_rank,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.q_a_proj",
+        )
+        self.kv_a_proj_with_mqa = ReplicatedLinear(
+            config.hidden_size,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.kv_a_proj_with_mqa",
+        )
+        self.q_a_layernorm = RMSNorm(self.q_lora_rank, config.rms_norm_eps)
+        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, config.rms_norm_eps)
+        self.q_b_proj = ColumnParallelLinear(
+            self.q_lora_rank,
+            self.num_heads * self.qk_head_dim,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.q_b_proj",
+        )
+        self.kv_b_proj = ColumnParallelLinear(
+            self.kv_lora_rank,
+            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.kv_b_proj",
+        )
+        self.linear_gate = ColumnParallelLinear(
+            config.hidden_size,
+            self.num_heads * self.v_head_dim,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.linear_gate",
+        )
+        self.o_proj = RowParallelLinear(
+            self.num_heads * self.v_head_dim,
+            config.hidden_size,
+            bias=False,
+            quant_config=quant,
+            prefix=f"{prefix}.o_proj",
+        )
+        self.rotary_emb = get_rope(
+            self.qk_rope_head_dim,
+            max_position=vllm_config.model_config.max_model_len,
+            rope_parameters=rope_parameters,
+            is_neox_style=False,
+        )
+        self.learnable_sink_param = nn.Parameter(
+            torch.full((self.num_local_heads,), -float("inf"), dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.learnable_sink_param.weight_loader = self._load_sink
+        self.cache = FlashCache(
+            f"{prefix}.attn",
+            vllm_config.cache_config,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            torch.get_default_dtype(),
+        )
+        self.indexer = (
+            None
+            if window
+            else FlashGfx906Indexer(
+                vllm_config, _IndexerConfig(config, rope_parameters), f"{prefix}.indexer"
+            )
+        )
+        self.post_proj_norm = (
+            RMSNorm(config.hidden_size, config.rms_norm_eps)
+            if config.sandwich_norm and (window or not config.dsa_skip_attn_post_norm)
+            else None
+        )
+        self.w_uk: torch.Tensor | None = None
+        self.w_uv: torch.Tensor | None = None
+
+    def _load_sink(self, param: torch.Tensor, loaded: torch.Tensor) -> None:
+        local = self.num_local_heads
+        start = get_tensor_model_parallel_rank() * local
+        default_weight_loader(param, loaded.narrow(0, start, local))
+
+    def absorb_kv_b(self) -> None:
+        """Split kv_b into per-head W_UK / W_UV, whatever its quantization."""
+        lora = self.kv_lora_rank
+        eye = torch.eye(lora, dtype=self.act_dtype, device=self.learnable_sink_param.device)
+        weight_t = self.kv_b_proj(eye)[0].view(
+            lora, self.num_local_heads, self.qk_nope_head_dim + self.v_head_dim
+        )
+        self.w_uk = weight_t[..., : self.qk_nope_head_dim].permute(1, 2, 0).contiguous()
+        self.w_uv = weight_t[..., self.qk_nope_head_dim :].transpose(0, 1).contiguous()
+
+    def _selected_slots(
+        self, meta: FlashCacheMetadata, hidden_states, q_c, positions
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens = meta.num_actual_tokens
+        if self.indexer is None:
+            logical = window_positions(
+                meta.token_position, self.sliding_window, self.sliding_window
+            )
+            logical, counts = pack_front(logical)
+        else:
+            logical, counts = self.indexer(hidden_states, q_c, positions)
+            logical, counts = logical[:tokens], counts[:tokens]
+        requests = meta.token_request[:, None].expand_as(logical)
+        return meta.slots(requests, logical).int(), counts
+
+    def forward(self, positions, hidden_states):
+        num_tokens = hidden_states.shape[0]
+        q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
+        q = self.q_b_proj(q_c)[0].view(num_tokens, self.num_local_heads, self.qk_head_dim)
+        kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+        kv_c, k_pe = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), -1)
+        kv_c = self.kv_a_layernorm(kv_c.contiguous())
+        q_pe, k_pe = self.rotary_emb(
+            positions,
+            q[..., self.qk_nope_head_dim :].contiguous(),
+            k_pe.unsqueeze(1).contiguous(),
+        )
+        q_pe = q_pe.view(num_tokens, self.num_local_heads, self.qk_rope_head_dim)
+        out = hidden_states.new_zeros(num_tokens, self.num_local_heads, self.v_head_dim)
+        meta = self.cache.metadata()
+        if meta is not None:
+            if self.w_uk is None:
+                self.absorb_kv_b()
+            tokens = meta.num_actual_tokens
+            cache = self.cache.kv_cache
+            write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
+            slots, counts = self._selected_slots(meta, hidden_states, q_c, positions)
+            q_lat = torch.bmm(
+                q[:tokens, :, : self.qk_nope_head_dim].transpose(0, 1), self.w_uk
+            ).transpose(0, 1)
+            q_full = torch.cat((q_lat, q_pe[:tokens]), -1).contiguous()
+            latent = sparse_mla(
+                q_full,
+                cache,
+                slots,
+                counts,
+                self.learnable_sink_param,
+                self.scaling,
+                self.kv_lora_rank,
+            )
+            out[:tokens] = torch.bmm(latent.transpose(0, 1), self.w_uv).transpose(0, 1)
+        gate = self.linear_gate(hidden_states)[0]
+        out = (out.flatten(1).float() * torch.sigmoid(gate.float())).to(gate.dtype)
+        out = self.o_proj(out)[0]
+        return self.post_proj_norm(out) if self.post_proj_norm is not None else out
+
+
+class _IndexerConfig:
+    """The layer's config view with its own RoPE parameters, for the indexer."""
+
+    def __init__(self, config, rope_parameters):
+        self._config = config
+        self.rope_parameters = rope_parameters
+
+    def __getattr__(self, name):
+        return getattr(self._config, name)
