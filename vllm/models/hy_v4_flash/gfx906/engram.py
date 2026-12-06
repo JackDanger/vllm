@@ -50,6 +50,7 @@ class Int4EngramTable(nn.Module):
         self.group = group
         self.fp8 = False
         self.rows = self.vocab_end - self.vocab_start
+        self.device = torch.device("cuda", torch.cuda.current_device())
         self.host: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._views: list[torch.Tensor] | None = None
 
@@ -81,7 +82,7 @@ class Int4EngramTable(nn.Module):
         for begin in range(0, self.rows, QUANTIZE_CHUNK_ROWS):
             end = min(self.rows, begin + QUANTIZE_CHUNK_ROWS)
             rows = value[self.vocab_start + begin : self.vocab_start + end]
-            q, s, m = quantize_rows_int4(rows.float(), self.group)
+            q, s, m = quantize_rows_int4(rows.to(self.device).float(), self.group)
             packed[begin:end].copy_(q)
             scales[begin:end].copy_(s)
             mins[begin:end].copy_(m)
