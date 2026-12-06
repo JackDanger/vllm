@@ -12,6 +12,8 @@ from torch import nn
 
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
+from .ihc_kernels import ihc_post, ihc_pre
+
 
 class HCPre(nn.Module):
     def __init__(self, config, prefix: str):
@@ -36,6 +38,14 @@ class HCPre(nn.Module):
         self, streams: torch.Tensor, out_dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`[T, hc, d]` fp32 streams -> (`[T, d]` sub-block input, `[T, hc]` post gates)."""
+        if streams.is_cuda:
+            return ihc_pre(
+                streams, self.hc_fn.weight, self.hc_scale, self.hc_base,
+                self.magnitude, self.hc_eps, self.norm_eps, out_dtype,
+            )
+        return self.forward_native(streams, out_dtype)
+
+    def forward_native(self, streams, out_dtype):
         hc = self.hc_mult
         flat = streams.flatten(1)
         rsqrt = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.norm_eps)
@@ -70,6 +80,8 @@ class HCLayer(nn.Module):
 
     @staticmethod
     def post(output: torch.Tensor, streams: torch.Tensor, post: torch.Tensor) -> torch.Tensor:
+        if streams.is_cuda:
+            return ihc_post(output, streams, post)
         return post.unsqueeze(-1) * output.float().unsqueeze(1) + streams
 
 
