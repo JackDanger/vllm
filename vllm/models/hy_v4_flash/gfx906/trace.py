@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-step activation checksums for bisecting numerical divergence (eager only).
+"""Per-step activation checksums for bisecting numerical divergence (eager only;
+nothing is recorded while a CUDA graph is being captured).
 
 With HY4_TRACE_DIR set, every `record` call appends one JSON line per rank:
 forward index, tensor name, float64 sum and absmax of the live rows.
@@ -20,8 +21,12 @@ def begin_forward() -> None:
         _state["forward"] += 1
 
 
+def _off() -> bool:
+    return not DIRECTORY or torch.cuda.is_current_stream_capturing()
+
+
 def record(name: str, tensor: torch.Tensor, rows: int | None = None) -> None:
-    if not DIRECTORY:
+    if _off():
         return
     if _state["file"] is None:
         from vllm.distributed import get_tensor_model_parallel_rank
@@ -41,7 +46,7 @@ FROM_POSITION = int(os.environ.get("HY4_TRACE_FROM", "-1"))
 
 def record_selection(layer: int, positions: torch.Tensor, logical: torch.Tensor, counts: torch.Tensor) -> None:
     """Selected logical key positions of every row at or past HY4_TRACE_FROM."""
-    if not DIRECTORY or FROM_POSITION < 0:
+    if _off() or FROM_POSITION < 0:
         return
     rows = (positions >= FROM_POSITION).nonzero().flatten().tolist()
     if not rows:

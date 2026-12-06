@@ -241,6 +241,14 @@ class HYV4FlashGfx906ForCausalLM(HYV4FlashForCausalLMMixin, nn.Module):
 
         return HYV4FlashModelState
 
+    def process_weights_after_loading(self) -> None:
+        """Absorb each attention layer's kv_b and permute IndexPool's pooling
+        weights once, before the KV cache is sized and graphs are captured."""
+        for layer in self.model.layers:
+            layer.self_attn.absorb_kv_b()
+            if layer.self_attn.indexer is not None:
+                layer.self_attn.indexer.prepare()
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states.float())
 

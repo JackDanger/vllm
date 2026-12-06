@@ -9,6 +9,8 @@ so the loop never reads a dead tail. Scores, the running max and the softmax
 denominator stay in fp32; the sink enters the denominator as one more logit.
 """
 
+import dataclasses
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -89,25 +91,31 @@ def _sparse_mla_kernel(
     indices_stride,
     out_stride_t,
     out_stride_h,
-    split_len,
     scale,
     HEADS: tl.constexpr,
     LORA: tl.constexpr,
     ROPE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     HAS_SINKS: tl.constexpr,
     SPLITS: tl.constexpr,
 ):
+    """One (row, head block, latent slice, split) program: full Q.K scores over
+    the split's slots, P.V into its `BLOCK_L`-wide slice of the latent output.
+    Q.K runs in `BLOCK_D`-wide column chunks and P.V per slice, so no dot
+    operand holds a whole 576-wide row (on gfx906's FMA dot path those are
+    replicated across lanes and spill); the first slice also writes the
+    split's max and sum."""
     token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    slices: tl.constexpr = LORA // BLOCK_L
+    head = (tl.program_id(1) // slices) * BLOCK_H + tl.arange(0, BLOCK_H)
+    latent_slice = tl.program_id(1) % slices
     split = tl.program_id(2)
     head_mask = head < HEADS
-    lora = tl.arange(0, LORA)
-    rope = tl.arange(0, ROPE)
+    value = latent_slice * BLOCK_L + tl.arange(0, BLOCK_L)
     q_row = q_ptr + token * q_stride_t + head[:, None] * q_stride_h
-    q_lat = tl.load(q_row + lora[None, :], mask=head_mask[:, None], other=0.0)
-    q_pe = tl.load(q_row + LORA + rope[None, :], mask=head_mask[:, None], other=0.0)
 
     if HAS_SINKS and SPLITS == 1:
         m_i = tl.load(sinks_ptr + head, mask=head_mask, other=0.0).to(tl.float32)
@@ -115,9 +123,10 @@ def _sparse_mla_kernel(
     else:
         m_i = tl.full((BLOCK_H,), float("-inf"), tl.float32)
         l_i = tl.zeros((BLOCK_H,), tl.float32)
-    acc = tl.zeros((BLOCK_H, LORA), tl.float32)
+    acc = tl.zeros((BLOCK_H, BLOCK_L), tl.float32)
 
     count = tl.load(counts_ptr + token)
+    split_len = tl.cdiv(tl.cdiv(count, SPLITS), BLOCK_N) * BLOCK_N
     first = split * split_len
     last = tl.minimum(count, first + split_len)
     columns = tl.arange(0, BLOCK_N)
@@ -128,35 +137,40 @@ def _sparse_mla_kernel(
         )
         live = live & (slot >= 0)
         row = cache_ptr + tl.maximum(slot, 0).to(tl.int64)[:, None] * (LORA + ROPE)
-        kv_lat = tl.load(row + lora[None, :], mask=live[:, None], other=0.0)
-        kv_pe = tl.load(row + LORA + rope[None, :], mask=live[:, None], other=0.0)
-        scores = tl.dot(q_lat, tl.trans(kv_lat)) + tl.dot(q_pe, tl.trans(kv_pe))
+        scores = tl.zeros((BLOCK_H, BLOCK_N), tl.float32)
+        for chunk in range(0, LORA + ROPE, BLOCK_D):
+            dims = chunk + tl.arange(0, BLOCK_D)
+            q_chunk = tl.load(q_row + dims[None, :], mask=head_mask[:, None], other=0.0)
+            kv_chunk = tl.load(row + dims[None, :], mask=live[:, None], other=0.0)
+            scores += tl.dot(q_chunk, tl.trans(kv_chunk))
         scores = tl.where(live[None, :], scores * scale, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
         p = tl.exp(scores - m_new[:, None])
         p = tl.where(live[None, :], p, 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(kv_lat.dtype), kv_lat)
+        kv_value = tl.load(row + value[None, :], mask=live[:, None], other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(kv_value.dtype), kv_value)
         m_i = m_new
 
     if SPLITS == 1:
         l_i = tl.where(l_i > 0, l_i, 1.0)
         out = acc / l_i[:, None]
         tl.store(
-            out_ptr + token * out_stride_t + head[:, None] * out_stride_h + lora[None, :],
+            out_ptr + token * out_stride_t + head[:, None] * out_stride_h + value[None, :],
             out.to(out_ptr.dtype.element_ty),
             mask=head_mask[:, None],
         )
     else:
         part = (token * SPLITS + split) * HEADS + head
         tl.store(
-            part_acc_ptr + part[:, None] * LORA + lora[None, :],
+            part_acc_ptr + part[:, None] * LORA + value[None, :],
             acc,
             mask=head_mask[:, None],
         )
-        tl.store(part_ml_ptr + part * 2, m_i, mask=head_mask)
-        tl.store(part_ml_ptr + part * 2 + 1, l_i, mask=head_mask)
+        if latent_slice == 0:
+            tl.store(part_ml_ptr + part * 2, m_i, mask=head_mask)
+            tl.store(part_ml_ptr + part * 2 + 1, l_i, mask=head_mask)
 
 
 @triton.jit
@@ -171,33 +185,72 @@ def _combine_splits_kernel(
     LORA: tl.constexpr,
     SPLITS: tl.constexpr,
     HAS_SINKS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_L: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
-    splits = tl.arange(0, SPLITS)
-    part = (token * SPLITS + splits) * HEADS + head
-    m = tl.load(part_ml_ptr + part * 2)
-    l = tl.load(part_ml_ptr + part * 2 + 1)
+    lora = tl.program_id(2) * BLOCK_L + tl.arange(0, BLOCK_L)
+    m_all = tl.full((), float("-inf"), tl.float32)
     if HAS_SINKS:
         sink = tl.load(sinks_ptr + head).to(tl.float32)
-    else:
-        sink = float("-inf")
-    m_all = tl.maximum(tl.max(m, axis=0), sink)
-    weight = tl.where(m == float("-inf"), 0.0, tl.exp(m - m_all))
-    total = tl.sum(l * weight, axis=0)
+        m_all = tl.maximum(m_all, sink)
+    for first in range(0, SPLITS, BLOCK_S):
+        splits = first + tl.arange(0, BLOCK_S)
+        part = (token * SPLITS + splits) * HEADS + head
+        m = tl.load(part_ml_ptr + part * 2, mask=splits < SPLITS, other=float("-inf"))
+        m_all = tl.maximum(m_all, tl.max(m, axis=0))
+    total = tl.full((), 0.0, tl.float32)
     if HAS_SINKS:
-        total += tl.exp(sink - m_all)
-    lora = tl.arange(0, LORA)
-    acc = tl.load(part_acc_ptr + part[:, None] * LORA + lora[None, :])
-    out = tl.sum(acc * weight[:, None], axis=0) / tl.where(total > 0, total, 1.0)
+        total = tl.where(m_all == float("-inf"), 0.0, tl.exp(sink - m_all))
+    acc = tl.zeros((BLOCK_L,), tl.float32)
+    for first in range(0, SPLITS, BLOCK_S):
+        splits = first + tl.arange(0, BLOCK_S)
+        live = splits < SPLITS
+        part = (token * SPLITS + splits) * HEADS + head
+        m = tl.load(part_ml_ptr + part * 2, mask=live, other=float("-inf"))
+        l = tl.load(part_ml_ptr + part * 2 + 1, mask=live, other=0.0)
+        weight = tl.where(m == float("-inf"), 0.0, tl.exp(m - m_all))
+        total += tl.sum(l * weight, axis=0)
+        part_acc = tl.load(
+            part_acc_ptr + part[:, None] * LORA + lora[None, :], mask=live[:, None], other=0.0
+        )
+        acc += tl.sum(part_acc * weight[:, None], axis=0)
+    out = acc / tl.where(total > 0, total, 1.0)
     tl.store(
         out_ptr + token * out_stride_t + head * out_stride_h + lora,
         out.to(out_ptr.dtype.element_ty),
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class DecodeLaunch:
+    """Split-K launch shape for batches of at most `DECODE_SPLIT_TOKENS` rows.
+
+    One decode row has too few heads to fill an MI50's 60 CUs, so its slots are
+    split until the batch issues about `programs` programs, never into more
+    slices than one `block_n` tile each of the widest selection; each row
+    divides its own live count evenly over the slices.
+    """
+
+    programs: int
+    block_n: int
+    block_l: int
+    num_warps: int
+    num_stages: int
+
+    def splits(self, num_tokens: int, head_programs: int, width: int) -> int:
+        wanted = max(1, self.programs // (num_tokens * head_programs))
+        widest = triton.next_power_of_2(triton.cdiv(width, self.block_n))
+        return min(triton.next_power_of_2(wanted), widest)
+
+
 DECODE_SPLIT_TOKENS = 32
-SPLIT_LEN = 256
+DECODE_LAUNCH = DecodeLaunch(programs=256, block_n=16, block_l=512, num_warps=4, num_stages=1)
+PREFILL_BLOCK_N = 16
+MLA_BLOCK_D = 64
+COMBINE_BLOCK_S = 16
+COMBINE_BLOCK_L = 128
 
 
 def sparse_mla(
@@ -209,12 +262,14 @@ def sparse_mla(
     scale: float,
     lora: int,
     out: torch.Tensor | None = None,
+    launch: DecodeLaunch | None = None,
 ) -> torch.Tensor:
     """Latent attention of each query row over its selected cache slots.
 
     Batches of at most `DECODE_SPLIT_TOKENS` rows split each row's slots into
-    `SPLIT_LEN` slices run in parallel and merged afterwards; larger batches
-    have enough rows to fill the GPU one program per row.
+    slices run in parallel and merged afterwards (`launch`, default
+    `DECODE_LAUNCH`); larger batches have enough rows to fill the GPU one
+    program per row.
 
     Args:
         q: `[T, H, lora + rope]` absorbed queries (latent part, then rope part).
@@ -225,6 +280,7 @@ def sparse_mla(
         scale: softmax scale applied to the raw dot products.
         lora: width of the latent part.
         out: optional `[T, H, lora]` output.
+        launch: decode split-K shape, for tuning.
 
     Returns:
         `[T, H, lora]` attention-weighted latent values.
@@ -238,10 +294,15 @@ def sparse_mla(
     if num_tokens == 0:
         return out
     width_k = indices.shape[1]
-    splits = 1
-    if num_tokens <= DECODE_SPLIT_TOKENS and width_k > SPLIT_LEN:
-        splits = triton.next_power_of_2(triton.cdiv(width_k, SPLIT_LEN))
-    split_len = triton.cdiv(width_k, splits)
+    block_h = 16
+    splits, block_n, block_l, num_warps, num_stages = 1, PREFILL_BLOCK_N, lora, 4, 1
+    if num_tokens <= DECODE_SPLIT_TOKENS:
+        launch = launch or DECODE_LAUNCH
+        block_n, block_l = launch.block_n, launch.block_l
+        num_warps, num_stages = launch.num_warps, launch.num_stages
+    head_programs = triton.cdiv(heads, block_h) * (lora // block_l)
+    if num_tokens <= DECODE_SPLIT_TOKENS:
+        splits = launch.splits(num_tokens, head_programs, width_k)
     if splits > 1:
         part_acc = torch.empty(
             (num_tokens * splits * heads, lora), dtype=torch.float32, device=q.device
@@ -251,8 +312,7 @@ def sparse_mla(
         )
     else:
         part_acc = part_ml = out
-    block_h = 16
-    _sparse_mla_kernel[(num_tokens, triton.cdiv(heads, block_h), splits)](
+    _sparse_mla_kernel[(num_tokens, head_programs, splits)](
         q,
         cache,
         indices,
@@ -266,19 +326,21 @@ def sparse_mla(
         indices.stride(0),
         out.stride(0),
         out.stride(1),
-        split_len,
         scale,
         HEADS=heads,
         LORA=lora,
         ROPE=rope,
         BLOCK_H=block_h,
-        BLOCK_N=32,
+        BLOCK_N=block_n,
+        BLOCK_L=block_l,
+        BLOCK_D=MLA_BLOCK_D,
         HAS_SINKS=sinks is not None,
         SPLITS=splits,
-        num_warps=4,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     if splits > 1:
-        _combine_splits_kernel[(num_tokens, heads)](
+        _combine_splits_kernel[(num_tokens, heads, triton.cdiv(lora, COMBINE_BLOCK_L))](
             part_acc,
             part_ml,
             sinks if sinks is not None else q,
@@ -289,7 +351,9 @@ def sparse_mla(
             LORA=lora,
             SPLITS=splits,
             HAS_SINKS=sinks is not None,
-            num_warps=4,
+            BLOCK_S=COMBINE_BLOCK_S,
+            BLOCK_L=COMBINE_BLOCK_L,
+            num_warps=2,
         )
     return out
 

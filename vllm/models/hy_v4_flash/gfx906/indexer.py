@@ -14,18 +14,27 @@ dropped.
 
 Each token's cache row holds `[raw key | pooled key]`; the pooled half is
 written at the slot of a group's last token when that group completes.
+Writes, pooling, scoring and the assembled selection are the kernels in
+`indexpool.py`, shared by prefill and decode.
 """
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.triton_utils import triton
 
 from . import trace
-from .cache import FlashCache, FlashCacheMetadata
+from .cache import FlashCache
+from .indexpool import (
+    INDEX_DIM,
+    PoolWeights,
+    assemble_selection,
+    pool_completed_groups,
+    score_groups,
+    write_keys,
+)
 
-INDEX_DIM = 128
 SCORE_CHUNK_TOKENS = 256
 
 
@@ -49,13 +58,6 @@ def rotate_indexer(x, positions, rope_dim, inverse):
     return torch.cat((nope.float(), rotated), dim=-1)
 
 
-def pack_front(candidates: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stably move each row's non-negative entries to its front."""
-    valid = candidates >= 0
-    order = torch.argsort((~valid).to(torch.int8), dim=-1, stable=True)
-    return candidates.gather(-1, order), valid.sum(-1).int()
-
-
 class FlashGfx906Indexer(nn.Module):
     def __init__(self, vllm_config, config, prefix):
         super().__init__()
@@ -63,6 +65,12 @@ class FlashGfx906Indexer(nn.Module):
         self.ratio = config.compressed_indexer_compress_ratio
         self.group_budget = config.compressed_indexer_group_topk - 1
         self.width = config.index_topk
+        if self.width != self.ratio * (self.group_budget + 1):
+            raise ValueError("IndexPool selects ratio x group_topk positions per row")
+        self.max_groups = max(
+            triton.cdiv(vllm_config.model_config.max_model_len, self.ratio), self.group_budget
+        )
+        self.pool_weights: PoolWeights | None = None
         self.num_heads = config.compressed_indexer_num_attention_heads
         self.rope_dim = config.qk_rope_head_dim
         self.register_buffer(
@@ -107,109 +115,66 @@ class FlashGfx906Indexer(nn.Module):
             torch.get_default_dtype(),
         )
 
-    def _new_groups(self, meta: FlashCacheMetadata):
-        """(group ids, their member slots) completed by this batch, or None.
-
-        Every IndexPool cache shares the batch's metadata, so this is computed
-        once per step and kept on it.
-        """
-        if hasattr(meta, "_hy4_new_groups"):
-            return meta._hy4_new_groups
-        requests, groups = [], []
-        for r in range(meta.num_reqs):
-            start, end = meta.query_start_loc_cpu[r], meta.query_start_loc_cpu[r + 1]
-            length = meta.seq_lens_cpu[r]
-            first, last = (length - (end - start)) // self.ratio, length // self.ratio
-            if last > first:
-                requests += [r] * (last - first)
-                groups += range(first, last)
-        found = None
-        if groups:
-            device = meta.token_position.device
-            request = torch.tensor(requests, dtype=torch.long).to(device, non_blocking=True)
-            group = torch.tensor(groups, dtype=torch.long).to(device, non_blocking=True)
-            members = group[:, None] * self.ratio + torch.arange(self.ratio, device=device)
-            found = group, meta.slots(request[:, None].expand_as(members), members)
-        meta._hy4_new_groups = found
-        return found
-
-    def _pool_new_groups(self, meta: FlashCacheMetadata, rows: torch.Tensor) -> None:
-        found = self._new_groups(meta)
-        if found is None:
-            return
-        group, slots = found
-        raw = rows[slots.flatten(), :INDEX_DIM].float().view(-1, self.ratio, INDEX_DIM)
-        values = self.key_value_projection(raw)
-        gates = self.key_gate_projection(raw)
-        probabilities = (gates + self.intra_group_ape.float()).softmax(1)
-        pooled = (values * probabilities).sum(1)
-        pooled = F.rms_norm(pooled, (INDEX_DIM,), self.key_norm.weight.float(), self.eps)
-        pooled = rotate_indexer(
-            pooled, group * self.ratio, self.rope_dim, self.rope_inverse
+    def prepare(self) -> None:
+        """Permute the pooling weights for the IndexPool kernels, once after loading."""
+        self.pool_weights = PoolWeights.build(
+            self.key_value_projection.weight,
+            self.key_gate_projection.weight,
+            self.intra_group_ape,
+            self.key_norm.weight,
+            self.rope_inverse,
         )
-        rows[slots[:, -1], INDEX_DIM:] = pooled.to(rows.dtype)
 
-    def forward(self, hidden_states, q_c, positions):
-        """Write this batch's keys and pooled groups, then select.
+    def forward(self, hidden_states, q_c):
+        """Write this batch's keys and the groups it completes, then select.
 
-        Returns None when every row selects all of its causal positions (no
-        request has more than `group_budget` complete groups); otherwise the
-        packed logical positions `[tokens, width]` and their counts.
+        Returns None for a non-uniform batch in which no row has more than
+        `group_budget` complete groups (every row selects all of its causal
+        positions); otherwise each row's logical positions `[tokens, width]`,
+        live ones first, and their counts. A uniform batch always returns a
+        selection, so a CUDA graph can capture it.
         """
         meta = self.k_cache.metadata()
         if meta is None:
             return None
         tokens = meta.num_actual_tokens
         rows = self.k_cache.kv_cache.view(-1, 2 * INDEX_DIM)
+        slots = meta.slot_mapping[:tokens]
+        positions = meta.token_position
+        requests = meta.token_request()
         keys = self.token_key_norm(self.token_key_projection(hidden_states[:tokens])[0])
-        rows[meta.slot_mapping[:tokens], :INDEX_DIM] = keys.to(rows.dtype)
-        self._pool_new_groups(meta, rows)
-        long_requests = [
-            r
-            for r in range(meta.num_reqs)
-            if (meta.seq_lens_cpu[r] - 1) // self.ratio > self.group_budget
-        ]
-        if not long_requests:
-            return None
-        token_position = meta.token_position
-        upper = token_position // self.ratio
-        columns = torch.arange(self.width, device=rows.device)
-        selected = torch.where(columns[None] <= token_position[:, None], columns[None], -1)
+        write_keys(keys, slots, rows)
+        pool_completed_groups(
+            rows, slots, positions, requests, meta.block_table, meta.block_size,
+            self.pool_weights, self.ratio, self.eps,
+        )
+        if meta.uniform_query_len is None:
+            longest = (max(meta.seq_lens_cpu, default=0) - 1) // self.ratio
+            if longest <= self.group_budget:
+                return None
+            width_groups, chunk = longest, SCORE_CHUNK_TOKENS
+        else:
+            width_groups, chunk = self.max_groups, tokens
         query = self.query_projection(q_c[:tokens])[0].view(tokens, self.num_heads, INDEX_DIM)
-        query = rotate_indexer(query, token_position, self.rope_dim, self.rope_inverse)
+        query = rotate_indexer(query, positions, self.rope_dim, self.rope_inverse).contiguous()
         weights = self.head_weight_projection(hidden_states[:tokens])[0].float()
-        weights = weights * (self.num_heads**-0.5 * INDEX_DIM**-0.5)
-        for r in long_requests:
-            self._select(meta, rows, r, query, weights, upper, token_position, selected)
-        logical, counts = pack_front(selected)
-        trace.record_selection(self.layer_idx, token_position, logical, counts)
-        return logical, counts
-
-    def _select(self, meta, rows, r, query, weights, upper, token_position, selected):
-        start, end = meta.query_start_loc_cpu[r], meta.query_start_loc_cpu[r + 1]
-        complete = meta.seq_lens_cpu[r] // self.ratio
-        device = rows.device
-        group = torch.arange(complete, device=device)
-        last = group * self.ratio + self.ratio - 1
-        slots = meta.slots(torch.full_like(last, r), last)
-        keys = rows[slots, INDEX_DIM:].float()
-        offsets = torch.arange(self.ratio, device=device)
-        for begin in range(start, end, SCORE_CHUNK_TOKENS):
-            stop = min(end, begin + SCORE_CHUNK_TOKENS)
-            bound = upper[begin:stop]
-            if int(bound.max()) <= self.group_budget:
-                continue
-            scores = torch.einsum("thd,gd->thg", query[begin:stop], keys).relu_()
-            logits = torch.einsum("thg,th->tg", scores, weights[begin:stop])
-            logits.masked_fill_(group[None] >= bound[:, None], float("-inf"))
-            values, chosen = logits.topk(self.group_budget, dim=-1)
-            chosen = torch.where(values > float("-inf"), chosen, -1)
-            history = chosen[..., None] * self.ratio + offsets
-            history = torch.where(chosen[..., None] >= 0, history, -1).flatten(1)
-            position = token_position[begin:stop]
-            tail = bound[:, None] * self.ratio + offsets
-            tail = torch.where(tail <= position[:, None], tail, -1)
-            row = torch.cat((history, tail), -1)
-            selected[begin:stop] = torch.where(
-                (bound > self.group_budget)[:, None], row, selected[begin:stop]
+        weights = (weights * (self.num_heads**-0.5 * INDEX_DIM**-0.5)).contiguous()
+        logical, counts = [], []
+        for begin in range(0, tokens, chunk):
+            end = min(tokens, begin + chunk)
+            logits = score_groups(
+                query[begin:end], weights[begin:end], rows, slots[begin:end],
+                positions[begin:end], requests[begin:end], meta.block_table, meta.block_size,
+                self.ratio, self.group_budget, width_groups,
             )
+            chosen = logits.topk(self.group_budget, dim=-1).indices
+            part = assemble_selection(
+                chosen, slots[begin:end], positions[begin:end], self.ratio,
+                self.group_budget, self.width,
+            )
+            logical.append(part[0])
+            counts.append(part[1])
+        logical = logical[0] if len(logical) == 1 else torch.cat(logical)
+        counts = counts[0] if len(counts) == 1 else torch.cat(counts)
+        trace.record_selection(self.layer_idx, positions, logical, counts)
+        return logical, counts

@@ -54,7 +54,8 @@ def contiguous_slots(
     """Cache slots of each row's last `window` (or all) causal positions, packed.
 
     Every layer of one cache group shares this batch's metadata object, so the
-    result is computed once per step and kept on it.
+    result is computed once per step and kept on it. Padding rows (slot < 0)
+    select nothing.
     """
     key = f"_hy4_{kind}_slots"
     cached = getattr(meta, key, None)
@@ -63,9 +64,10 @@ def contiguous_slots(
     position = meta.token_position
     first = position * 0 if window is None else (position - window + 1).clamp_min(0)
     count = position + 1 if window is None else (position + 1).clamp(0, window)
+    count = torch.where(meta.slot_mapping >= 0, count, 0)
     columns = torch.arange(width, device=position.device)
     logical = torch.where(columns[None] < count[:, None], first[:, None] + columns, -1)
-    requests = meta.token_request[:, None].expand_as(logical)
+    requests = meta.token_request()[:, None].expand_as(logical)
     cached = meta.slots(requests, logical).int(), count.int()
     setattr(meta, key, cached)
     return cached
@@ -182,7 +184,13 @@ class HYV4FlashGfx906Attention(nn.Module):
         default_weight_loader(param, loaded.narrow(0, start, local))
 
     def absorb_kv_b(self) -> None:
-        """Split kv_b into per-head W_UK / W_UV, whatever its quantization."""
+        """Split kv_b into per-head W_UK / W_UV, whatever its quantization.
+
+        Runs once after loading, so the weights exist before the KV cache is
+        sized and before any CUDA graph is captured.
+        """
+        if self.w_uk is not None:
+            return
         lora = self.kv_lora_rank
         eye = torch.eye(lora, dtype=self.act_dtype, device=self.learnable_sink_param.device)
         weight_t = self.kv_b_proj(eye)[0].view(
@@ -192,7 +200,7 @@ class HYV4FlashGfx906Attention(nn.Module):
         self.w_uv = weight_t[..., self.qk_nope_head_dim :].transpose(0, 1).contiguous()
 
     def _selected_slots(
-        self, meta: FlashCacheMetadata, hidden_states, q_c, positions
+        self, meta: FlashCacheMetadata, hidden_states, q_c
     ) -> tuple[torch.Tensor, torch.Tensor, bool]:
         """Selected cache slots per row, their counts, and whether every row's
         selection is a contiguous run ending at its own position."""
@@ -201,12 +209,12 @@ class HYV4FlashGfx906Attention(nn.Module):
                 meta, "window", self.sliding_window, self.sliding_window
             )
             return slots, counts, True
-        selected = self.indexer(hidden_states, q_c, positions)
+        selected = self.indexer(hidden_states, q_c)
         if selected is None:
             slots, counts = contiguous_slots(meta, "causal", None, self.topk_width)
             return slots, counts, True
         logical, counts = selected
-        requests = meta.token_request[:, None].expand_as(logical)
+        requests = meta.token_request()[:, None].expand_as(logical)
         return meta.slots(requests, logical).int(), counts, False
 
     def forward(self, positions, hidden_states):
@@ -223,7 +231,7 @@ class HYV4FlashGfx906Attention(nn.Module):
         )
         q_pe = q_pe.view(num_tokens, self.num_local_heads, self.qk_rope_head_dim)
         out = hidden_states.new_empty(num_tokens, self.num_local_heads, self.v_head_dim)
-        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, positions, out)
+        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, out)
         gate = self.linear_gate(hidden_states)[0]
         out = (out.flatten(1).float() * torch.sigmoid(gate.float())).to(gate.dtype)
         out = self.o_proj(out)[0]
@@ -231,30 +239,33 @@ class HYV4FlashGfx906Attention(nn.Module):
 
 
 @eager_break_during_capture
-def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, positions, out):
+def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, out):
     """Write `out` with the layer's sparse attention; reads per-batch metadata.
 
     Everything that depends on the batch's metadata (cache writes, selection,
     the indexer and the attention kernel) runs here, so a breakable CUDA graph
-    replays it eagerly between captured segments.
+    replays it eagerly between captured segments. A uniform batch issues only
+    device work on the runner's persistent buffers, so a FULL graph captures
+    it; it never takes the contiguous prefill kernel, whose row segments are
+    host-side.
     """
     out.zero_()
     meta = layer.cache.metadata()
     if meta is None:
         return
     if layer.w_uk is None:
-        layer.absorb_kv_b()
+        raise RuntimeError("HYV4 Flash attention ran before absorb_kv_b")
     tokens = meta.num_actual_tokens
     cache = layer.cache.kv_cache
     write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
-    slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c, positions)
+    slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c)
     trace.record(f"L{layer.layer_idx}.counts", counts)
     trace.record(f"L{layer.layer_idx}.slots", slots.clamp_min(0))
     q_lat = torch.bmm(
         q[:tokens, :, : layer.qk_nope_head_dim].transpose(0, 1), layer.w_uk
     ).transpose(0, 1)
     q_full = torch.cat((q_lat, q_pe[:tokens]), -1).contiguous()
-    if contiguous and tokens > DECODE_SPLIT_TOKENS:
+    if contiguous and meta.uniform_query_len is None and tokens > DECODE_SPLIT_TOKENS:
         starts = meta.query_start_loc_cpu
         latent = contiguous_mla(
             q_full,
