@@ -323,3 +323,61 @@ def assemble_selection(
         RATIO=ratio, WIDTH=width, BLOCK=block, num_warps=4,
     )
     return logical, counts
+
+
+SELECT_MAX_WIDTH = 8192
+
+
+@triton.jit
+def _select_kernel(
+    logits_ptr,
+    slots_ptr,
+    positions_ptr,
+    chosen_ptr,
+    logits_stride,
+    chosen_stride,
+    width,
+    budget,
+    RATIO: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots_ptr + token)
+    position = tl.load(positions_ptr + token).to(tl.int64)
+    upper = tl.where(slot >= 0, position // RATIO, 0)
+    if upper > budget:
+        groups = tl.arange(0, BLOCK)
+        live = groups < tl.minimum(upper, width)
+        logit = tl.load(logits_ptr + token * logits_stride + groups, mask=live, other=float("-inf"))
+        bits = logit.to(tl.int32, bitcast=True)
+        key = (bits ^ ((bits >> 31) | -2147483648)).to(tl.uint32, bitcast=True)
+        key = tl.where(live, key, 0)
+        threshold = tl.zeros((), tl.uint32)
+        for bit in tl.static_range(31, -1, -1):
+            candidate = threshold | (1 << bit)
+            if tl.sum((key >= candidate).to(tl.int32), axis=0) >= budget:
+                threshold = candidate
+        above = key > threshold
+        ties = (key == threshold) & live
+        room = budget - tl.sum(above.to(tl.int32), axis=0)
+        keep = above | (ties & (tl.cumsum(ties.to(tl.int32), axis=0) <= room))
+        rank = tl.cumsum(keep.to(tl.int32), axis=0) - 1
+        tl.store(chosen_ptr + token * chosen_stride + rank, groups.to(tl.int64), mask=keep)
+
+
+def select_groups(logits: torch.Tensor, slots: torch.Tensor, positions: torch.Tensor, ratio: int,
+                  budget: int) -> torch.Tensor:
+    """The `budget` highest-scoring groups of every row with more than `budget`
+    complete groups, in ascending group order (ties broken toward lower
+    groups); rows with fewer are left unset, as `assemble_selection` ignores
+    them. `torch.topk` picks the same set up to ties, in score order."""
+    num_tokens, width = logits.shape
+    assert width <= SELECT_MAX_WIDTH
+    chosen = torch.empty((num_tokens, budget), dtype=torch.int64, device=logits.device)
+    if num_tokens == 0:
+        return chosen
+    _select_kernel[(num_tokens,)](
+        logits, slots, positions, chosen, logits.stride(0), chosen.stride(0), width, budget,
+        RATIO=ratio, BLOCK=triton.next_power_of_2(width), num_warps=4,
+    )
+    return chosen

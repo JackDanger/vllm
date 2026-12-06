@@ -31,6 +31,7 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from . import trace
 from .cache import FlashCache, FlashCacheMetadata
 from .indexer import FlashGfx906Indexer
+from .latent_heads import head_projection
 from .sparse_mla import (
     DECODE_SPLIT_TOKENS,
     contiguous_mla,
@@ -230,17 +231,17 @@ class HYV4FlashGfx906Attention(nn.Module):
             k_pe.unsqueeze(1).contiguous(),
         )
         q_pe = q_pe.view(num_tokens, self.num_local_heads, self.qk_rope_head_dim)
-        out = hidden_states.new_empty(num_tokens, self.num_local_heads, self.v_head_dim)
-        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, out)
         gate = self.linear_gate(hidden_states)[0]
-        out = (out.flatten(1).float() * torch.sigmoid(gate.float())).to(gate.dtype)
-        out = self.o_proj(out)[0]
+        out = hidden_states.new_empty(num_tokens, self.num_local_heads, self.v_head_dim)
+        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out)
+        out = self.o_proj(out.flatten(1))[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
 
 
 @eager_break_during_capture
-def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, out):
-    """Write `out` with the layer's sparse attention; reads per-batch metadata.
+def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out):
+    """Write `out` with the layer's gated sparse attention (the latent result
+    through W_UV, times sigmoid(gate)); reads per-batch metadata.
 
     Everything that depends on the batch's metadata (cache writes, selection,
     the indexer and the attention kernel) runs here, so a breakable CUDA graph
@@ -249,22 +250,24 @@ def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, out):
     it; it never takes the contiguous prefill kernel, whose row segments are
     host-side.
     """
-    out.zero_()
     meta = layer.cache.metadata()
     if meta is None:
+        out.zero_()
         return
     if layer.w_uk is None:
         raise RuntimeError("HYV4 Flash attention ran before absorb_kv_b")
     tokens = meta.num_actual_tokens
+    out[tokens:].zero_()
     cache = layer.cache.kv_cache
     write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
     slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c)
     trace.record(f"L{layer.layer_idx}.counts", counts)
     trace.record(f"L{layer.layer_idx}.slots", slots.clamp_min(0))
-    q_lat = torch.bmm(
-        q[:tokens, :, : layer.qk_nope_head_dim].transpose(0, 1), layer.w_uk
-    ).transpose(0, 1)
-    q_full = torch.cat((q_lat, q_pe[:tokens]), -1).contiguous()
+    q_full = q.new_empty((tokens, layer.num_local_heads, layer.kv_lora_rank + layer.qk_rope_head_dim))
+    head_projection(
+        q[:tokens, :, : layer.qk_nope_head_dim], layer.w_uk, q_full[..., : layer.kv_lora_rank]
+    )
+    q_full[..., layer.kv_lora_rank :] = q_pe[:tokens]
     if contiguous and meta.uniform_query_len is None and tokens > DECODE_SPLIT_TOKENS:
         starts = meta.query_start_loc_cpu
         latent = contiguous_mla(
@@ -288,7 +291,7 @@ def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, out):
             layer.scaling,
             layer.kv_lora_rank,
         )
-    out[:tokens] = torch.bmm(latent.transpose(0, 1), layer.w_uv).transpose(0, 1)
+    head_projection(latent, layer.w_uv, out[:tokens], gate[:tokens])
 
 
 class _IndexerConfig:

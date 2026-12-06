@@ -360,12 +360,10 @@ def sparse_mla(
 
 @triton.jit
 def _contiguous_pass(
-    acc, m_i, l_i, q_lat, q_pe, cache_ptr, list_ptr, list_first, n_keys,
-    low, position, row_mask, scale,
-    LORA: tl.constexpr, ROPE: tl.constexpr, BLOCK_N: tl.constexpr,
+    acc, m_i, l_i, q_row, cache_ptr, list_ptr, list_first, n_keys,
+    low, position, row_mask, scale, value,
+    LORA: tl.constexpr, ROPE: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
-    lora = tl.arange(0, LORA)
-    rope = tl.arange(0, ROPE)
     columns = tl.arange(0, BLOCK_N)
     for start in range(0, n_keys, BLOCK_N):
         live = start + columns < n_keys
@@ -379,15 +377,19 @@ def _contiguous_pass(
             & row_mask[:, None]
         )
         key = cache_ptr + tl.maximum(slot, 0).to(tl.int64)[:, None] * (LORA + ROPE)
-        kv_lat = tl.load(key + lora[None, :], mask=live[:, None], other=0.0)
-        kv_pe = tl.load(key + LORA + rope[None, :], mask=live[:, None], other=0.0)
-        scores = tl.dot(q_lat, tl.trans(kv_lat)) + tl.dot(q_pe, tl.trans(kv_pe))
+        scores = tl.zeros(row_live.shape, tl.float32)
+        for chunk in range(0, LORA + ROPE, BLOCK_D):
+            dims = chunk + tl.arange(0, BLOCK_D)
+            q_chunk = tl.load(q_row + dims[None, :], mask=row_mask[:, None], other=0.0)
+            kv_chunk = tl.load(key + dims[None, :], mask=live[:, None], other=0.0)
+            scores += tl.dot(q_chunk, tl.trans(kv_chunk))
         scores = tl.where(row_live, scores * scale, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
         p = tl.where(row_live, tl.exp(scores - m_new[:, None]), 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(kv_lat.dtype), kv_lat)
+        kv_value = tl.load(key + value[None, :], mask=live[:, None], other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(kv_value.dtype), kv_value)
         m_i = m_new
     return acc, m_i, l_i
 
@@ -415,25 +417,27 @@ def _contiguous_mla_kernel(
     BLOCK_H: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     HAS_SINKS: tl.constexpr,
 ):
     """ROWS consecutive query rows x BLOCK_H heads share one pass over keys.
 
     Every row selects a contiguous run of positions ending at its own, so the
     group's keys are the first row's run before the last row's, then the last
-    row's run; each row keeps only keys inside its own run.
+    row's run; each row keeps only keys inside its own run. As in
+    `_sparse_mla_kernel`, Q.K runs in `BLOCK_D` column chunks and each program
+    accumulates one `BLOCK_L` slice of the latent output.
     """
+    slices: tl.constexpr = LORA // BLOCK_L
     first_row = row_start + tl.program_id(0) * ROWS
     last_row = tl.minimum(first_row + ROWS, row_end) - 1
     m = tl.arange(0, ROWS * BLOCK_H)
     row = first_row + m // BLOCK_H
-    head = tl.program_id(1) * BLOCK_H + m % BLOCK_H
+    head = (tl.program_id(1) // slices) * BLOCK_H + m % BLOCK_H
+    value = (tl.program_id(1) % slices) * BLOCK_L + tl.arange(0, BLOCK_L)
     row_mask = (row <= last_row) & (head < HEADS)
-    lora = tl.arange(0, LORA)
-    rope = tl.arange(0, ROPE)
     q_row = q_ptr + row.to(tl.int64)[:, None] * q_stride_t + head[:, None] * q_stride_h
-    q_lat = tl.load(q_row + lora[None, :], mask=row_mask[:, None], other=0.0)
-    q_pe = tl.load(q_row + LORA + rope[None, :], mask=row_mask[:, None], other=0.0)
     position = tl.load(positions_ptr + row, mask=row_mask, other=0)
     count = tl.load(counts_ptr + row, mask=row_mask, other=0)
     low = position - count + 1
@@ -448,25 +452,40 @@ def _contiguous_mla_kernel(
     else:
         m_i = tl.full((ROWS * BLOCK_H,), float("-inf"), tl.float32)
         l_i = tl.zeros((ROWS * BLOCK_H,), tl.float32)
-    acc = tl.zeros((ROWS * BLOCK_H, LORA), tl.float32)
+    acc = tl.zeros((ROWS * BLOCK_H, BLOCK_L), tl.float32)
     acc, m_i, l_i = _contiguous_pass(
-        acc, m_i, l_i, q_lat, q_pe, cache_ptr,
+        acc, m_i, l_i, q_row, cache_ptr,
         indices_ptr + first_row.to(tl.int64) * indices_stride, first_first,
         tl.minimum(first_count, last_first - first_first),
-        low, position, row_mask, scale, LORA, ROPE, BLOCK_N,
+        low, position, row_mask, scale, value, LORA, ROPE, BLOCK_N, BLOCK_D,
     )
     acc, m_i, l_i = _contiguous_pass(
-        acc, m_i, l_i, q_lat, q_pe, cache_ptr,
+        acc, m_i, l_i, q_row, cache_ptr,
         indices_ptr + last_row.to(tl.int64) * indices_stride, last_first, last_count,
-        low, position, row_mask, scale, LORA, ROPE, BLOCK_N,
+        low, position, row_mask, scale, value, LORA, ROPE, BLOCK_N, BLOCK_D,
     )
     out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
     tl.store(
         out_ptr + row.to(tl.int64)[:, None] * out_stride_t + head[:, None] * out_stride_h
-        + lora[None, :],
+        + value[None, :],
         out.to(out_ptr.dtype.element_ty),
         mask=row_mask[:, None],
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class ContiguousLaunch:
+    """Launch shape of `contiguous_mla`: rows x heads per program, key tile,
+    latent slice width and warps."""
+
+    rows: int
+    block_h: int
+    block_n: int
+    block_l: int
+    num_warps: int
+
+
+CONTIGUOUS_LAUNCH = ContiguousLaunch(rows=4, block_h=8, block_n=16, block_l=256, num_warps=4)
 
 
 def contiguous_mla(
@@ -480,6 +499,7 @@ def contiguous_mla(
     scale: float,
     lora: int,
     out: torch.Tensor | None = None,
+    launch: ContiguousLaunch | None = None,
 ) -> torch.Tensor:
     """`sparse_mla` for rows whose selections are contiguous runs ending at their
     own position (window or all-causal), as at prefill.
@@ -487,23 +507,26 @@ def contiguous_mla(
     Args:
         positions: `[T]` logical position of each row.
         segments: `(start, end)` row ranges, each within one request.
+        launch: launch shape, for tuning.
     """
     num_tokens, heads, width = q.shape
     if out is None:
         out = q.new_empty((num_tokens, heads, lora))
-    block_h = min(8, triton.next_power_of_2(heads))
-    rows = max(1, 32 // block_h)
+    launch = launch or CONTIGUOUS_LAUNCH
+    block_h = min(launch.block_h, triton.next_power_of_2(heads))
+    programs_per_rows = triton.cdiv(heads, block_h) * (lora // launch.block_l)
     for row_start, row_end in segments:
         if row_end <= row_start:
             continue
-        _contiguous_mla_kernel[(triton.cdiv(row_end - row_start, rows), triton.cdiv(heads, block_h))](
+        _contiguous_mla_kernel[(triton.cdiv(row_end - row_start, launch.rows), programs_per_rows)](
             q, cache, indices, counts, positions,
             sinks if sinks is not None else q, out,
             row_start, row_end,
             q.stride(0), q.stride(1), indices.stride(0), out.stride(0), out.stride(1),
             scale,
-            HEADS=heads, LORA=lora, ROPE=width - lora, BLOCK_H=block_h, ROWS=rows,
-            BLOCK_N=32, HAS_SINKS=sinks is not None, num_warps=4,
+            HEADS=heads, LORA=lora, ROPE=width - lora, BLOCK_H=block_h, ROWS=launch.rows,
+            BLOCK_N=launch.block_n, BLOCK_L=launch.block_l, BLOCK_D=MLA_BLOCK_D,
+            HAS_SINKS=sinks is not None, num_warps=launch.num_warps,
         )
     return out
 

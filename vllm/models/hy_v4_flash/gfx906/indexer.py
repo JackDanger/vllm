@@ -28,10 +28,12 @@ from . import trace
 from .cache import FlashCache
 from .indexpool import (
     INDEX_DIM,
+    SELECT_MAX_WIDTH,
     PoolWeights,
     assemble_selection,
     pool_completed_groups,
     score_groups,
+    select_groups,
     write_keys,
 )
 
@@ -167,7 +169,12 @@ class FlashGfx906Indexer(nn.Module):
                 positions[begin:end], requests[begin:end], meta.block_table, meta.block_size,
                 self.ratio, self.group_budget, width_groups,
             )
-            chosen = logits.topk(self.group_budget, dim=-1).indices
+            if meta.uniform_query_len is not None and width_groups <= SELECT_MAX_WIDTH:
+                chosen = select_groups(
+                    logits, slots[begin:end], positions[begin:end], self.ratio, self.group_budget
+                )
+            else:
+                chosen = logits.topk(self.group_budget, dim=-1).indices
             part = assemble_selection(
                 chosen, slots[begin:end], positions[begin:end], self.ratio,
                 self.group_budget, self.width,
