@@ -300,7 +300,7 @@ class DecodeLaunch:
 
 
 DECODE_SPLIT_TOKENS = 32
-DECODE_LAUNCH = DecodeLaunch(programs=256, block_n=16, block_l=512, num_warps=4, num_stages=1)
+DECODE_LAUNCH = DecodeLaunch(programs=128, block_n=16, block_l=512, num_warps=2, num_stages=1)
 PREFILL_BLOCK_N = 16
 MLA_BLOCK_D = 64
 COMBINE_BLOCK_S = 16
@@ -539,7 +539,7 @@ class ContiguousLaunch:
     num_warps: int
 
 
-CONTIGUOUS_LAUNCH = ContiguousLaunch(rows=4, block_h=8, block_n=16, block_l=256, num_warps=4)
+CONTIGUOUS_LAUNCH = ContiguousLaunch(rows=2, block_h=8, block_n=32, block_l=512, num_warps=4)
 
 
 def contiguous_mla(
