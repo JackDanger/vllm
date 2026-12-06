@@ -32,6 +32,7 @@ from . import trace
 from .cache import FlashCache, FlashCacheMetadata
 from .indexer import FlashGfx906Indexer
 from .latent_heads import head_projection
+from .selection_snapshot import SelectionSnapshot
 from .sparse_mla import (
     DECODE_SPLIT_TOKENS,
     contiguous_mla,
@@ -158,19 +159,13 @@ class HYV4FlashGfx906Attention(nn.Module):
             requires_grad=False,
         )
         self.learnable_sink_param.weight_loader = self._load_sink
-        self.cache = FlashCache(
-            f"{prefix}.attn",
-            vllm_config.cache_config,
-            self.kv_lora_rank + self.qk_rope_head_dim,
-            torch.get_default_dtype(),
-        )
+        self.cache = self._make_cache(vllm_config, prefix)
         self.indexer = (
             None
             if window
-            else FlashGfx906Indexer(
-                vllm_config, _IndexerConfig(config, rope_parameters), f"{prefix}.indexer"
-            )
+            else self._make_indexer(vllm_config, config, rope_parameters, prefix)
         )
+        self.selection_snapshot: SelectionSnapshot | None = None
         self.post_proj_norm = (
             RMSNorm(config.hidden_size, config.rms_norm_eps)
             if config.sandwich_norm and (window or not config.dsa_skip_attn_post_norm)
@@ -178,6 +173,23 @@ class HYV4FlashGfx906Attention(nn.Module):
         )
         self.w_uk: torch.Tensor | None = None
         self.w_uv: torch.Tensor | None = None
+
+    def _make_cache(self, vllm_config, prefix) -> FlashCache | None:
+        """The latent cache this layer owns and registers with the engine."""
+        return FlashCache(
+            f"{prefix}.attn",
+            vllm_config.cache_config,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            torch.get_default_dtype(),
+        )
+
+    def _make_indexer(
+        self, vllm_config, config, rope_parameters, prefix
+    ) -> FlashGfx906Indexer | None:
+        """The IndexPool indexer a sparse layer selects its history with."""
+        return FlashGfx906Indexer(
+            vllm_config, _IndexerConfig(config, rope_parameters), f"{prefix}.indexer"
+        )
 
     def _load_sink(self, param: torch.Tensor, loaded: torch.Tensor) -> None:
         local = self.num_local_heads
@@ -211,6 +223,8 @@ class HYV4FlashGfx906Attention(nn.Module):
             )
             return slots, counts, True
         selected = self.indexer(hidden_states, q_c)
+        if self.selection_snapshot is not None:
+            self.selection_snapshot.record(meta, selected)
         if selected is None:
             slots, counts = contiguous_slots(meta, "causal", None, self.topk_width)
             return slots, counts, True
@@ -218,7 +232,9 @@ class HYV4FlashGfx906Attention(nn.Module):
         requests = meta.token_request()[:, None].expand_as(logical)
         return meta.slots(requests, logical).int(), counts, False
 
-    def forward(self, positions, hidden_states):
+    def project(self, positions, hidden_states):
+        """Each row's compressed query `q_c`, per-head query `q`, rotated
+        `q_pe`, normalized latent `kv_c` and rotated `k_pe`."""
         num_tokens = hidden_states.shape[0]
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         q = self.q_b_proj(q_c)[0].view(num_tokens, self.num_local_heads, self.qk_head_dim)
@@ -231,11 +247,36 @@ class HYV4FlashGfx906Attention(nn.Module):
             k_pe.unsqueeze(1).contiguous(),
         )
         q_pe = q_pe.view(num_tokens, self.num_local_heads, self.qk_rope_head_dim)
-        gate = self.linear_gate(hidden_states)[0]
-        out = hidden_states.new_empty(num_tokens, self.num_local_heads, self.v_head_dim)
-        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out)
+        return q_c, q, q_pe, kv_c, k_pe
+
+    def absorb_query(self, q, q_pe):
+        """`[T, H, lora + rope]` queries in the absorbed form `sparse_mla` reads."""
+        q_full = q.new_empty((q.shape[0], self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim))
+        head_projection(q[:, :, : self.qk_nope_head_dim], self.w_uk, q_full[..., : self.kv_lora_rank])
+        q_full[..., self.kv_lora_rank :] = q_pe
+        return q_full
+
+    def expand_latent(self, latent, gate, out=None):
+        """Gated per-head values `[T, H, v]` of attention-weighted latents
+        `[T, H, lora]`: `latent @ W_UV` times `sigmoid(gate)`."""
+        if out is None:
+            out = latent.new_empty((latent.shape[0], self.num_local_heads, self.v_head_dim))
+        head_projection(latent, self.w_uv, out, gate)
+        return out
+
+    def finish(self, out):
+        """Project the gated per-head values out and apply the post norm."""
         out = self.o_proj(out.flatten(1))[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
+
+    def forward(self, positions, hidden_states):
+        q_c, q, q_pe, kv_c, k_pe = self.project(positions, hidden_states)
+        gate = self.linear_gate(hidden_states)[0]
+        out = hidden_states.new_empty(
+            hidden_states.shape[0], self.num_local_heads, self.v_head_dim
+        )
+        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out)
+        return self.finish(out)
 
 
 @eager_break_during_capture
@@ -263,11 +304,7 @@ def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out):
     slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c)
     trace.record(f"L{layer.layer_idx}.counts", counts)
     trace.record(f"L{layer.layer_idx}.slots", slots.clamp_min(0))
-    q_full = q.new_empty((tokens, layer.num_local_heads, layer.kv_lora_rank + layer.qk_rope_head_dim))
-    head_projection(
-        q[:tokens, :, : layer.qk_nope_head_dim], layer.w_uk, q_full[..., : layer.kv_lora_rank]
-    )
-    q_full[..., layer.kv_lora_rank :] = q_pe[:tokens]
+    q_full = layer.absorb_query(q[:tokens], q_pe[:tokens])
     if contiguous and meta.uniform_query_len is None and tokens > DECODE_SPLIT_TOKENS:
         starts = meta.query_start_loc_cpu
         latent = contiguous_mla(
@@ -291,7 +328,7 @@ def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out):
             layer.scaling,
             layer.kv_lora_rank,
         )
-    head_projection(latent, layer.w_uv, out[:tokens], gate[:tokens])
+    layer.expand_latent(latent, gate[:tokens], out[:tokens])
 
 
 class _IndexerConfig:

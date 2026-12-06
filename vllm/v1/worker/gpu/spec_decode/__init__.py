@@ -26,6 +26,12 @@ def init_speculator(vllm_config: VllmConfig, device: torch.device):
         )
 
         return DFlashSpeculator(vllm_config, device)
+    elif speculative_config.method == "dfly":
+        from vllm.models.hy_v4_flash.gfx906.dfly_speculator import (
+            HYV4FlashGfx906DFlySpeculator,
+        )
+
+        return HYV4FlashGfx906DFlySpeculator(vllm_config, device)
     elif speculative_config.method == "dspark":
         from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
             DSparkSpeculator,

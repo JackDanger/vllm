@@ -615,10 +615,11 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if speculative_config is None:
             return 0
-        if speculative_config.use_dflash():
-            # DFlash requires an extra lookahead slot since it uses in-fill-style
-            # decoding instead of standard next-token sampling, so it has a query
-            # for the last sampled token plus queries for each draft token.
+        if speculative_config.use_dflash() or speculative_config.use_dfly():
+            # DFlash and DFly require an extra lookahead slot since they use
+            # in-fill-style decoding instead of standard next-token sampling, so
+            # they have a query for the last sampled token plus queries for each
+            # draft token.
             return self.num_speculative_tokens + 1
         if speculative_config.use_eagle() or speculative_config.uses_draft_model():
             # DSpark (covered by use_eagle) drafts a block of num_speculative_tokens
@@ -2577,16 +2578,17 @@ class VllmConfig:
                 "mtp",
                 "dflash",
                 "dspark",
+                "dfly",
                 "extract_hidden_states",
             ):
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 
             # V2 EagleSpeculator does not support parallel_drafting (for P-Eagle).
-            # DFlash and DSpark use parallel drafting natively in V2 via their
-            # own speculators.
+            # DFlash, DSpark and DFly use parallel drafting natively in V2 via
+            # their own speculators.
             if (
                 speculative_config.parallel_drafting
-                and speculative_config.method not in ("dflash", "dspark")
+                and speculative_config.method not in ("dflash", "dspark", "dfly")
             ):
                 unsupported.append("parallel drafting for EAGLE speculative decoding")
 

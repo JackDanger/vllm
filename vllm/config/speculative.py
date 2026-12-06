@@ -66,6 +66,7 @@ MTPModelTypes = Literal[
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
 DSparkModelTypes = Literal["dspark"]
+DFlyModelTypes = Literal["dfly"]
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
 ]
@@ -79,6 +80,7 @@ SpeculativeMethod = Literal[
     EagleModelTypes,
     NgramGPUTypes,
     DSparkModelTypes,
+    DFlyModelTypes,
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
@@ -1129,6 +1131,10 @@ class SpeculativeConfig:
                 self.model = self.target_model_config.model
                 if not self.quantization:
                     self.quantization = self.target_model_config.quantization
+            elif self.method == "dfly":
+                if self.target_model_config is None:
+                    raise ValueError("target_model_config must be present for dfly")
+                self.model = self.target_model_config.model
             elif self.method in ("ngram", "[ngram]"):
                 self.model = "ngram"
             elif self.method == "ngram_gpu":
@@ -1200,6 +1206,8 @@ class SpeculativeConfig:
             self.prompt_lookup_min = 0
             self.draft_model_config = self.target_model_config
             self.draft_parallel_config = self.target_parallel_config
+        elif self.method == "dfly":
+            self._configure_dfly()
         elif self.method == "extract_hidden_states":
             from vllm.transformers_utils.configs.extract_hidden_states import (
                 ExtractHiddenStatesConfig,
@@ -1521,6 +1529,31 @@ class SpeculativeConfig:
 
         return self
 
+    def _configure_dfly(self) -> None:
+        """DFly drafts from layers that ship inside the target checkpoint and
+        share its KV cache, so the draft runs with the target's model and
+        parallel configs."""
+        from vllm.models.hy_v4_flash.dfly_config import DFlyConfig
+
+        if self.target_model_config is None:
+            raise ValueError("target_model_config must be present for dfly")
+        if self.model not in (None, self.target_model_config.model):
+            raise ValueError("DFly weights must be in the target checkpoint")
+        if self.quantization is not None:
+            raise ValueError("DFly draft layers are not quantized")
+        if self.rejection_sample_method not in ("standard", "synthetic"):
+            raise ValueError("DFly requires standard or synthetic verification")
+        dfly = DFlyConfig.from_target(
+            self.target_model_config, self.num_speculative_tokens
+        )
+        self.num_speculative_tokens = dfly.num_speculative_tokens
+        self.model = self.target_model_config.model
+        self.prompt_lookup_max = 0
+        self.prompt_lookup_min = 0
+        self.parallel_drafting = True
+        self.draft_model_config = self.target_model_config
+        self.draft_parallel_config = self.target_parallel_config
+
     def _validate_suffix_decoding(self):
         if not has_arctic_inference():
             raise ImportError(
@@ -1817,8 +1850,8 @@ class SpeculativeConfig:
         """
         num_draft_tokens = self.num_speculative_tokens
 
-        if self.use_dflash():
-            # DFlash uses one bonus query followed by K mask queries.
+        if self.use_dflash() or self.use_dfly():
+            # DFlash and DFly use one bonus query followed by K mask queries.
             return num_draft_tokens
 
         if self.parallel_drafting:
@@ -1867,6 +1900,9 @@ class SpeculativeConfig:
 
     def use_dspark(self) -> bool:
         return self.method == "dspark"
+
+    def use_dfly(self) -> bool:
+        return self.method == "dfly"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
         return self.num_speculative_tokens_per_batch_size is not None
