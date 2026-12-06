@@ -13,6 +13,7 @@ the IndexPool indexer.
 import torch
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -196,33 +197,46 @@ class HYV4FlashGfx906Attention(nn.Module):
             k_pe.unsqueeze(1).contiguous(),
         )
         q_pe = q_pe.view(num_tokens, self.num_local_heads, self.qk_rope_head_dim)
-        out = hidden_states.new_zeros(num_tokens, self.num_local_heads, self.v_head_dim)
-        meta = self.cache.metadata()
-        if meta is not None:
-            if self.w_uk is None:
-                self.absorb_kv_b()
-            tokens = meta.num_actual_tokens
-            cache = self.cache.kv_cache
-            write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
-            slots, counts = self._selected_slots(meta, hidden_states, q_c, positions)
-            q_lat = torch.bmm(
-                q[:tokens, :, : self.qk_nope_head_dim].transpose(0, 1), self.w_uk
-            ).transpose(0, 1)
-            q_full = torch.cat((q_lat, q_pe[:tokens]), -1).contiguous()
-            latent = sparse_mla(
-                q_full,
-                cache,
-                slots,
-                counts,
-                self.learnable_sink_param,
-                self.scaling,
-                self.kv_lora_rank,
-            )
-            out[:tokens] = torch.bmm(latent.transpose(0, 1), self.w_uv).transpose(0, 1)
+        out = hidden_states.new_empty(num_tokens, self.num_local_heads, self.v_head_dim)
+        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, positions, out)
         gate = self.linear_gate(hidden_states)[0]
         out = (out.flatten(1).float() * torch.sigmoid(gate.float())).to(gate.dtype)
         out = self.o_proj(out)[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
+
+
+@eager_break_during_capture
+def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, positions, out):
+    """Write `out` with the layer's sparse attention; reads per-batch metadata.
+
+    Everything that depends on the batch's metadata (cache writes, selection,
+    the indexer and the attention kernel) runs here, so a breakable CUDA graph
+    replays it eagerly between captured segments.
+    """
+    out.zero_()
+    meta = layer.cache.metadata()
+    if meta is None:
+        return
+    if layer.w_uk is None:
+        layer.absorb_kv_b()
+    tokens = meta.num_actual_tokens
+    cache = layer.cache.kv_cache
+    write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
+    slots, counts = layer._selected_slots(meta, hidden_states, q_c, positions)
+    q_lat = torch.bmm(
+        q[:tokens, :, : layer.qk_nope_head_dim].transpose(0, 1), layer.w_uk
+    ).transpose(0, 1)
+    q_full = torch.cat((q_lat, q_pe[:tokens]), -1).contiguous()
+    latent = sparse_mla(
+        q_full,
+        cache,
+        slots,
+        counts,
+        layer.learnable_sink_param,
+        layer.scaling,
+        layer.kv_lora_rank,
+    )
+    out[:tokens] = torch.bmm(latent.transpose(0, 1), layer.w_uv).transpose(0, 1)
 
 
 class _IndexerConfig:
