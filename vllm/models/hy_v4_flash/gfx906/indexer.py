@@ -22,6 +22,7 @@ from torch import nn
 
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
+from . import trace
 from .cache import FlashCache, FlashCacheMetadata
 
 INDEX_DIM = 128
@@ -58,6 +59,7 @@ def pack_front(candidates: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 class FlashGfx906Indexer(nn.Module):
     def __init__(self, vllm_config, config, prefix):
         super().__init__()
+        self.layer_idx = int(prefix.split(".layers.")[1].split(".")[0])
         self.ratio = config.compressed_indexer_compress_ratio
         self.group_budget = config.compressed_indexer_group_topk - 1
         self.width = config.index_topk
@@ -179,7 +181,9 @@ class FlashGfx906Indexer(nn.Module):
         weights = weights * (self.num_heads**-0.5 * INDEX_DIM**-0.5)
         for r in long_requests:
             self._select(meta, rows, r, query, weights, upper, token_position, selected)
-        return pack_front(selected)
+        logical, counts = pack_front(selected)
+        trace.record_selection(self.layer_idx, token_position, logical, counts)
+        return logical, counts
 
     def _select(self, meta, rows, r, query, weights, upper, token_position, selected):
         start, end = meta.query_start_loc_cpu[r], meta.query_start_loc_cpu[r + 1]

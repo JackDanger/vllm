@@ -28,6 +28,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 
+from . import trace
 from .cache import FlashCache, FlashCacheMetadata
 from .indexer import FlashGfx906Indexer
 from .sparse_mla import (
@@ -247,6 +248,8 @@ def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, positions, out):
     cache = layer.cache.kv_cache
     write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
     slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c, positions)
+    trace.record(f"L{layer.layer_idx}.counts", counts)
+    trace.record(f"L{layer.layer_idx}.slots", slots.clamp_min(0))
     q_lat = torch.bmm(
         q[:tokens, :, : layer.qk_nope_head_dim].transpose(0, 1), layer.w_uk
     ).transpose(0, 1)

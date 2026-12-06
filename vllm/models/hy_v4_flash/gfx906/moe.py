@@ -23,6 +23,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
+from . import trace
+
 logger = init_logger(__name__)
 
 
@@ -193,10 +195,18 @@ class HYV4MoEFused(nn.Module):
         # router_logits: (num_tokens, n_experts); the gate stores fp32 weights
         # and emits fp32 logits, so no explicit upcast is needed here.
         router_logits, _ = self.gate(hidden_states)
+        if trace.DIRECTORY:
+            trace.record(f"{self.prefix}.in", hidden_states)
+            trace.record(f"{self.prefix}.router", router_logits)
+            if self.shared_experts is not None:
+                trace.record(f"{self.prefix}.shared", self.shared_experts(hidden_states))
+            if self.routed_expert_down_proj is not None:
+                trace.record(f"{self.prefix}.latent", self.routed_expert_down_proj(hidden_states)[0])
 
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=router_logits
         )
+        trace.record(f"{self.prefix}.out", final_hidden_states)
         return final_hidden_states.view(orig_shape)
 
 

@@ -37,6 +37,7 @@ from vllm.models.hy_v4_flash.common.model import (
 )
 from vllm.sequence import IntermediateTensors
 
+from . import trace
 from .attention import HYV4FlashGfx906Attention
 from .engram import Gfx906FlashEngram
 from .hc import HCHead, HCLayer
@@ -78,9 +79,11 @@ class HYV4FlashGfx906DecoderLayer(nn.Module):
         streams = self.hc_attn_layer.prepare_input(streams)
         x, post = self.hc_attn_layer.pre(streams, dtype)
         x = self.self_attn(positions, self.input_layernorm(x))
+        trace.record(f"L{self.layer_idx}.attn", x)
         streams = HCLayer.post(x, streams, post)
         x, post = self.hc_mlp_layer.pre(streams, dtype)
         x = self.mlp(self.post_attention_layernorm(x))
+        trace.record(f"L{self.layer_idx}.mlp", x)
         return HCLayer.post(x, streams, post)
 
 
@@ -152,7 +155,11 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        trace.begin_forward()
         hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
+        trace.record("input_ids", input_ids)
+        if lookback_token_ids is not None:
+            trace.record("lookback", lookback_token_ids)
         hashes = None
         if self.engram_hash is not None:
             hashes = input_ids.new_empty(
@@ -176,7 +183,9 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         for index, layer in enumerate(self.layers):
             if index in hash_indices:
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
+                trace.record(f"L{index}.hashes", hashes[hash_indices[index]])
                 hidden = layer.engram_layer(hidden, hashes[hash_indices[index]])
+                trace.record(f"L{index}.engram", hidden)
             hidden = layer(positions, hidden)
         hidden = self.hc_head(hidden)
         return torch.nn.functional.rms_norm(
