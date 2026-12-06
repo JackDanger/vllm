@@ -29,7 +29,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 
 from .cache import FlashCache, FlashCacheMetadata
-from .indexer import FlashGfx906Indexer, pack_front
+from .indexer import FlashGfx906Indexer
 from .sparse_mla import sparse_mla, write_latent_cache
 
 
@@ -42,11 +42,27 @@ def _plain_rope(parameters: dict) -> dict:
     }
 
 
-def window_positions(position: torch.Tensor, window: int, width: int) -> torch.Tensor:
+def contiguous_slots(
+    meta: FlashCacheMetadata, kind: str, window: int | None, width: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cache slots of each row's last `window` (or all) causal positions, packed.
+
+    Every layer of one cache group shares this batch's metadata object, so the
+    result is computed once per step and kept on it.
+    """
+    key = f"_hy4_{kind}_slots"
+    cached = getattr(meta, key, None)
+    if cached is not None:
+        return cached
+    position = meta.token_position
+    first = position * 0 if window is None else (position - window + 1).clamp_min(0)
+    count = position + 1 if window is None else (position + 1).clamp(0, window)
     columns = torch.arange(width, device=position.device)
-    first = (position - window + 1).clamp_min(0)
-    count = (position + 1).clamp(0, window)
-    return torch.where(columns[None] < count[:, None], first[:, None] + columns, -1)
+    logical = torch.where(columns[None] < count[:, None], first[:, None] + columns, -1)
+    requests = meta.token_request[:, None].expand_as(logical)
+    cached = meta.slots(requests, logical).int(), count.int()
+    setattr(meta, key, cached)
+    return cached
 
 
 class HYV4FlashGfx906Attention(nn.Module):
@@ -172,15 +188,12 @@ class HYV4FlashGfx906Attention(nn.Module):
     def _selected_slots(
         self, meta: FlashCacheMetadata, hidden_states, q_c, positions
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        tokens = meta.num_actual_tokens
         if self.indexer is None:
-            logical = window_positions(
-                meta.token_position, self.sliding_window, self.sliding_window
-            )
-            logical, counts = pack_front(logical)
-        else:
-            logical, counts = self.indexer(hidden_states, q_c, positions)
-            logical, counts = logical[:tokens], counts[:tokens]
+            return contiguous_slots(meta, "window", self.sliding_window, self.sliding_window)
+        selected = self.indexer(hidden_states, q_c, positions)
+        if selected is None:
+            return contiguous_slots(meta, "causal", None, self.topk_width)
+        logical, counts = selected
         requests = meta.token_request[:, None].expand_as(logical)
         return meta.slots(requests, logical).int(), counts
 

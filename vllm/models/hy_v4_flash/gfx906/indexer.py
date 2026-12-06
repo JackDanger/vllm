@@ -134,49 +134,38 @@ class FlashGfx906Indexer(nn.Module):
         rows[slots[:, -1], INDEX_DIM:] = pooled.to(rows.dtype)
 
     def forward(self, hidden_states, q_c, positions):
-        """Selected logical positions per query row, packed, and their counts."""
+        """Write this batch's keys and pooled groups, then select.
+
+        Returns None when every row selects all of its causal positions (no
+        request has more than `group_budget` complete groups); otherwise the
+        packed logical positions `[tokens, width]` and their counts.
+        """
         meta = self.k_cache.metadata()
-        num_tokens = hidden_states.shape[0]
-        device = hidden_states.device
         if meta is None:
-            empty = torch.full((num_tokens, self.width), -1, dtype=torch.int64, device=device)
-            return empty, torch.zeros(num_tokens, dtype=torch.int32, device=device)
+            return None
         tokens = meta.num_actual_tokens
         rows = self.k_cache.kv_cache.view(-1, 2 * INDEX_DIM)
         keys = self.token_key_norm(self.token_key_projection(hidden_states[:tokens])[0])
         rows[meta.slot_mapping[:tokens], :INDEX_DIM] = keys.to(rows.dtype)
         self._pool_new_groups(meta, rows)
-
-        token_position = meta.token_position
-        upper = token_position // self.ratio
-        columns = torch.arange(self.width, device=device)
-        dense = torch.where(
-            columns[None] <= token_position[:, None], columns[None], -1
-        )
-        selected = dense
         long_requests = [
             r
             for r in range(meta.num_reqs)
             if (meta.seq_lens_cpu[r] - 1) // self.ratio > self.group_budget
         ]
-        if long_requests:
-            selected = dense.clone()
-            query = self.query_projection(q_c[:tokens])[0].view(
-                tokens, self.num_heads, INDEX_DIM
-            )
-            query = rotate_indexer(query, token_position, self.rope_dim, self.rope_inverse)
-            weights = self.head_weight_projection(hidden_states[:tokens])[0].float()
-            weights = weights * (self.num_heads**-0.5 * INDEX_DIM**-0.5)
-            for r in long_requests:
-                self._select(meta, rows, r, query, weights, upper, token_position, selected)
-        indices, counts = pack_front(selected)
-        if num_tokens > tokens:
-            pad = torch.full(
-                (num_tokens - tokens, self.width), -1, dtype=indices.dtype, device=device
-            )
-            indices = torch.cat((indices, pad))
-            counts = torch.cat((counts, counts.new_zeros(num_tokens - tokens)))
-        return indices, counts
+        if not long_requests:
+            return None
+        token_position = meta.token_position
+        upper = token_position // self.ratio
+        columns = torch.arange(self.width, device=rows.device)
+        selected = torch.where(columns[None] <= token_position[:, None], columns[None], -1)
+        query = self.query_projection(q_c[:tokens])[0].view(tokens, self.num_heads, INDEX_DIM)
+        query = rotate_indexer(query, token_position, self.rope_dim, self.rope_inverse)
+        weights = self.head_weight_projection(hidden_states[:tokens])[0].float()
+        weights = weights * (self.num_heads**-0.5 * INDEX_DIM**-0.5)
+        for r in long_requests:
+            self._select(meta, rows, r, query, weights, upper, token_position, selected)
+        return pack_front(selected)
 
     def _select(self, meta, rows, r, query, weights, upper, token_position, selected):
         start, end = meta.query_start_loc_cpu[r], meta.query_start_loc_cpu[r + 1]
