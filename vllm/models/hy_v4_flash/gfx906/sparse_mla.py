@@ -82,11 +82,14 @@ def _sparse_mla_kernel(
     counts_ptr,
     sinks_ptr,
     out_ptr,
+    part_acc_ptr,
+    part_ml_ptr,
     q_stride_t,
     q_stride_h,
     indices_stride,
     out_stride_t,
     out_stride_h,
+    split_len,
     scale,
     HEADS: tl.constexpr,
     LORA: tl.constexpr,
@@ -94,9 +97,11 @@ def _sparse_mla_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HAS_SINKS: tl.constexpr,
+    SPLITS: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    split = tl.program_id(2)
     head_mask = head < HEADS
     lora = tl.arange(0, LORA)
     rope = tl.arange(0, ROPE)
@@ -104,7 +109,7 @@ def _sparse_mla_kernel(
     q_lat = tl.load(q_row + lora[None, :], mask=head_mask[:, None], other=0.0)
     q_pe = tl.load(q_row + LORA + rope[None, :], mask=head_mask[:, None], other=0.0)
 
-    if HAS_SINKS:
+    if HAS_SINKS and SPLITS == 1:
         m_i = tl.load(sinks_ptr + head, mask=head_mask, other=0.0).to(tl.float32)
         l_i = tl.full((BLOCK_H,), 1.0, tl.float32)
     else:
@@ -113,9 +118,11 @@ def _sparse_mla_kernel(
     acc = tl.zeros((BLOCK_H, LORA), tl.float32)
 
     count = tl.load(counts_ptr + token)
+    first = split * split_len
+    last = tl.minimum(count, first + split_len)
     columns = tl.arange(0, BLOCK_N)
-    for start in range(0, count, BLOCK_N):
-        live = start + columns < count
+    for start in range(first, last, BLOCK_N):
+        live = start + columns < last
         slot = tl.load(
             indices_ptr + token * indices_stride + start + columns, mask=live, other=-1
         )
@@ -126,19 +133,71 @@ def _sparse_mla_kernel(
         scores = tl.dot(q_lat, tl.trans(kv_lat)) + tl.dot(q_pe, tl.trans(kv_pe))
         scores = tl.where(live[None, :], scores * scale, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))
-        alpha = tl.exp(m_i - m_new)
+        alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
         p = tl.exp(scores - m_new[:, None])
+        p = tl.where(live[None, :], p, 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         acc = acc * alpha[:, None] + tl.dot(p.to(kv_lat.dtype), kv_lat)
         m_i = m_new
 
-    l_i = tl.where(l_i > 0, l_i, 1.0)
-    out = acc / l_i[:, None]
+    if SPLITS == 1:
+        l_i = tl.where(l_i > 0, l_i, 1.0)
+        out = acc / l_i[:, None]
+        tl.store(
+            out_ptr + token * out_stride_t + head[:, None] * out_stride_h + lora[None, :],
+            out.to(out_ptr.dtype.element_ty),
+            mask=head_mask[:, None],
+        )
+    else:
+        part = (token * SPLITS + split) * HEADS + head
+        tl.store(
+            part_acc_ptr + part[:, None] * LORA + lora[None, :],
+            acc,
+            mask=head_mask[:, None],
+        )
+        tl.store(part_ml_ptr + part * 2, m_i, mask=head_mask)
+        tl.store(part_ml_ptr + part * 2 + 1, l_i, mask=head_mask)
+
+
+@triton.jit
+def _combine_splits_kernel(
+    part_acc_ptr,
+    part_ml_ptr,
+    sinks_ptr,
+    out_ptr,
+    out_stride_t,
+    out_stride_h,
+    HEADS: tl.constexpr,
+    LORA: tl.constexpr,
+    SPLITS: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    splits = tl.arange(0, SPLITS)
+    part = (token * SPLITS + splits) * HEADS + head
+    m = tl.load(part_ml_ptr + part * 2)
+    l = tl.load(part_ml_ptr + part * 2 + 1)
+    if HAS_SINKS:
+        sink = tl.load(sinks_ptr + head).to(tl.float32)
+    else:
+        sink = float("-inf")
+    m_all = tl.maximum(tl.max(m, axis=0), sink)
+    weight = tl.where(m == float("-inf"), 0.0, tl.exp(m - m_all))
+    total = tl.sum(l * weight, axis=0)
+    if HAS_SINKS:
+        total += tl.exp(sink - m_all)
+    lora = tl.arange(0, LORA)
+    acc = tl.load(part_acc_ptr + part[:, None] * LORA + lora[None, :])
+    out = tl.sum(acc * weight[:, None], axis=0) / tl.where(total > 0, total, 1.0)
     tl.store(
-        out_ptr + token * out_stride_t + head[:, None] * out_stride_h + lora[None, :],
+        out_ptr + token * out_stride_t + head * out_stride_h + lora,
         out.to(out_ptr.dtype.element_ty),
-        mask=head_mask[:, None],
     )
+
+
+DECODE_SPLIT_TOKENS = 32
+SPLIT_LEN = 256
 
 
 def sparse_mla(
@@ -152,6 +211,10 @@ def sparse_mla(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Latent attention of each query row over its selected cache slots.
+
+    Batches of at most `DECODE_SPLIT_TOKENS` rows split each row's slots into
+    `SPLIT_LEN` slices run in parallel and merged afterwards; larger batches
+    have enough rows to fill the GPU one program per row.
 
     Args:
         q: `[T, H, lora + rope]` absorbed queries (latent part, then rope part).
@@ -174,19 +237,36 @@ def sparse_mla(
         out = q.new_empty((num_tokens, heads, lora))
     if num_tokens == 0:
         return out
+    width_k = indices.shape[1]
+    splits = 1
+    if num_tokens <= DECODE_SPLIT_TOKENS and width_k > SPLIT_LEN:
+        splits = triton.next_power_of_2(triton.cdiv(width_k, SPLIT_LEN))
+    split_len = triton.cdiv(width_k, splits)
+    if splits > 1:
+        part_acc = torch.empty(
+            (num_tokens * splits * heads, lora), dtype=torch.float32, device=q.device
+        )
+        part_ml = torch.empty(
+            (num_tokens * splits * heads, 2), dtype=torch.float32, device=q.device
+        )
+    else:
+        part_acc = part_ml = out
     block_h = 16
-    _sparse_mla_kernel[(num_tokens, triton.cdiv(heads, block_h))](
+    _sparse_mla_kernel[(num_tokens, triton.cdiv(heads, block_h), splits)](
         q,
         cache,
         indices,
         counts,
         sinks if sinks is not None else q,
         out,
+        part_acc,
+        part_ml,
         q.stride(0),
         q.stride(1),
         indices.stride(0),
         out.stride(0),
         out.stride(1),
+        split_len,
         scale,
         HEADS=heads,
         LORA=lora,
@@ -194,8 +274,23 @@ def sparse_mla(
         BLOCK_H=block_h,
         BLOCK_N=32,
         HAS_SINKS=sinks is not None,
+        SPLITS=splits,
         num_warps=4,
     )
+    if splits > 1:
+        _combine_splits_kernel[(num_tokens, heads)](
+            part_acc,
+            part_ml,
+            sinks if sinks is not None else q,
+            out,
+            out.stride(0),
+            out.stride(1),
+            HEADS=heads,
+            LORA=lora,
+            SPLITS=splits,
+            HAS_SINKS=sinks is not None,
+            num_warps=4,
+        )
     return out
 
 
