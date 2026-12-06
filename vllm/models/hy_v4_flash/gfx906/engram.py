@@ -106,14 +106,13 @@ class Int4EngramTable(nn.Module):
         self.allocate()
         assert self.host is not None
         path = os.path.join(os.path.dirname(manifest_path), entry["file"])
-        with safe_open(path, "pt", device="cpu") as f:
+        with safe_open(path, "np") as f:
             for name, target in zip(("packed", "scale", "min"), self.host):
                 source = f.get_slice(name)
                 for begin in range(0, self.rows, QUANTIZE_CHUNK_ROWS * 4):
                     end = min(self.rows, begin + QUANTIZE_CHUNK_ROWS * 4)
-                    target[begin:end].copy_(
-                        source[self.vocab_start + begin : self.vocab_start + end]
-                    )
+                    rows = source[self.vocab_start + begin : self.vocab_start + end]
+                    target[begin:end].copy_(torch.from_numpy(rows))
         self._views = None
 
     def load_dummy(self) -> None:
