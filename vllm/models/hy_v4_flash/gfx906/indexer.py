@@ -105,23 +105,37 @@ class FlashGfx906Indexer(nn.Module):
             torch.get_default_dtype(),
         )
 
-    def _pool_new_groups(self, meta: FlashCacheMetadata, rows: torch.Tensor) -> None:
+    def _new_groups(self, meta: FlashCacheMetadata):
+        """(group ids, their member slots) completed by this batch, or None.
+
+        Every IndexPool cache shares the batch's metadata, so this is computed
+        once per step and kept on it.
+        """
+        if hasattr(meta, "_hy4_new_groups"):
+            return meta._hy4_new_groups
         requests, groups = [], []
         for r in range(meta.num_reqs):
             start, end = meta.query_start_loc_cpu[r], meta.query_start_loc_cpu[r + 1]
             length = meta.seq_lens_cpu[r]
-            context = length - (end - start)
-            first, last = context // self.ratio, length // self.ratio
+            first, last = (length - (end - start)) // self.ratio, length // self.ratio
             if last > first:
-                requests.append(torch.full((last - first,), r, dtype=torch.long))
-                groups.append(torch.arange(first, last, dtype=torch.long))
-        if not groups:
+                requests += [r] * (last - first)
+                groups += range(first, last)
+        found = None
+        if groups:
+            device = meta.token_position.device
+            request = torch.tensor(requests, dtype=torch.long).to(device, non_blocking=True)
+            group = torch.tensor(groups, dtype=torch.long).to(device, non_blocking=True)
+            members = group[:, None] * self.ratio + torch.arange(self.ratio, device=device)
+            found = group, meta.slots(request[:, None].expand_as(members), members)
+        meta._hy4_new_groups = found
+        return found
+
+    def _pool_new_groups(self, meta: FlashCacheMetadata, rows: torch.Tensor) -> None:
+        found = self._new_groups(meta)
+        if found is None:
             return
-        device = rows.device
-        request = torch.cat(requests).to(device)
-        group = torch.cat(groups).to(device)
-        members = group[:, None] * self.ratio + torch.arange(self.ratio, device=device)
-        slots = meta.slots(request[:, None].expand_as(members), members)
+        group, slots = found
         raw = rows[slots.flatten(), :INDEX_DIM].float().view(-1, self.ratio, INDEX_DIM)
         values = self.key_value_projection(raw)
         gates = self.key_gate_projection(raw)
