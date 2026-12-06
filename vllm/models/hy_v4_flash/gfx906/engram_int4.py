@@ -3,8 +3,9 @@
 """int4 Engram tables in pinned host memory, gathered and dequantized on gfx906.
 
 Each table row is `dim` values in groups of `group` channels: packed nibbles
-(two per byte, low nibble first) plus an fp16 scale and fp16 zero point per
-group, value = (nibble - zero) * scale. Each tensor-parallel rank pins only the
+(two per byte, low nibble first) plus an fp16 scale and fp16 minimum per group,
+value = nibble * scale + min (track A's `hy4-engram-int4/v1` store). Each
+tensor-parallel rank pins only the
 rows of the hash heads it owns and reads them through UVA, so the host holds
 one copy of every table across all ranks.
 """
@@ -18,7 +19,7 @@ from vllm.triton_utils import tl, triton
 def _lookup_norm_int4_kernel(
     packed_ptr,
     scales_ptr,
-    zeros_ptr,
+    mins_ptr,
     hashes_ptr,
     gamma_ptr,
     out_ptr,
@@ -48,8 +49,8 @@ def _lookup_norm_int4_kernel(
     groups = DIM // GROUP
     group = lanes // GROUP
     scale = tl.load(scales_ptr + row * groups + group, mask=live, other=0.0)
-    zero = tl.load(zeros_ptr + row * groups + group, mask=live, other=0.0)
-    x = (nibble - zero.to(tl.float32)) * scale.to(tl.float32)
+    low = tl.load(mins_ptr + row * groups + group, mask=live, other=0.0)
+    x = nibble * scale.to(tl.float32) + low.to(tl.float32)
     x = tl.where(live, x, 0.0)
     rstd = tl.rsqrt(tl.sum(x * x, axis=1) / DIM + eps)[:, None]
     gamma = tl.load(gamma_ptr + heads * DIM + lanes, mask=mask, other=0.0)
@@ -63,7 +64,7 @@ def _lookup_norm_int4_kernel(
 def lookup_norm_int4(
     packed: torch.Tensor,
     scales: torch.Tensor,
-    zeros: torch.Tensor,
+    mins: torch.Tensor,
     hashes: torch.Tensor,
     vocab_start: int,
     vocab_end: int,
@@ -76,7 +77,7 @@ def lookup_norm_int4(
     Args:
         packed: `[rows, dim // 2]` uint8 nibbles (possibly a UVA view).
         scales: `[rows, dim // group]` per-group scales.
-        zeros: `[rows, dim // group]` per-group zero points.
+        mins: `[rows, dim // group]` per-group minimums.
         hashes: `[T, heads]` global buckets; one outside
             `[vocab_start, vocab_end)` zeroes its head.
         gamma: `[heads, dim]` per-head norm weights.
@@ -94,7 +95,7 @@ def lookup_norm_int4(
     _lookup_norm_int4_kernel[(num_tokens,)](
         packed,
         scales,
-        zeros,
+        mins,
         hashes,
         gamma,
         out,
@@ -113,21 +114,20 @@ def lookup_norm_int4(
 
 
 def quantize_rows_int4(rows: torch.Tensor, group: int):
-    """Asymmetric round-to-nearest int4 of `[n, dim]` rows (the layout above)."""
+    """Round-to-nearest int4 of `[n, dim]` rows in the layout above."""
     n, dim = rows.shape
     x = rows.float().view(n, dim // group, group)
-    low, high = x.amin(-1), x.amax(-1)
-    scale = ((high - low) / 15).clamp_min(1e-8)
-    zero = (-low / scale).round().clamp(0, 15)
-    q = (x / scale[..., None] + zero[..., None]).round().clamp(0, 15).to(torch.uint8)
+    low = x.amin(-1).half().float()
+    scale = ((x.amax(-1) - low) / 15).half().float().clamp_min(2.0**-24)
+    q = ((x - low[..., None]) / scale[..., None]).round().clamp(0, 15).to(torch.uint8)
     q = q.view(n, dim)
     packed = q[:, 0::2] | (q[:, 1::2] << 4)
-    return packed.contiguous(), scale.half(), zero.half()
+    return packed.contiguous(), scale.half(), low.half()
 
 
-def dequantize_rows_int4(packed, scales, zeros, group):
+def dequantize_rows_int4(packed, scales, mins, group):
     low, high = packed & 15, packed >> 4
     q = torch.stack((low, high), -1).flatten(1).float()
     n, dim = q.shape
     q = q.view(n, dim // group, group)
-    return ((q - zeros.float()[..., None]) * scales.float()[..., None]).view(n, dim)
+    return (q * scales.float()[..., None] + mins.float()[..., None]).view(n, dim)

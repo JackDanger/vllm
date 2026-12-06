@@ -119,8 +119,11 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
                     layer_id,
                     f"{prefix}.layers.{layer_id - 1}.engram_layer",
                 )
+                store = getattr(self.config, "engram_external_tables", None)
                 if dummy:
                     engram.multi_head_embedding.load_dummy()
+                elif store:
+                    engram.multi_head_embedding.load_store(store["manifest"], layer_id - 1)
                 self.layers[layer_id - 1].engram_layer = engram
         self.token_lookback_depth = (
             self.config.engram_max_ngram_size - 1 if self.config.engram_layer_ids else 0

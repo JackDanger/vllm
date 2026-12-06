@@ -4,12 +4,17 @@
 
 Hash heads are split across tensor-parallel ranks exactly as upstream does;
 each rank pins only the rows of its own heads, as packed int4 with per-group
-fp16 scale and zero point, and gathers them through UVA. The table comes from a
-pre-quantized directory (`VLLM_HY4_ENGRAM_INT4_DIR`) or, when the checkpoint
-carries the bf16 table, is quantized on load a chunk at a time.
+fp16 scale and minimum, and gathers them through UVA. The table comes from the
+pre-quantized store the config's `engram_external_tables.manifest` names
+(`hy4-engram-int4/v1`), or, when the checkpoint carries the bf16 table, is
+quantized on load a chunk at a time.
 """
 
+import json
+import os
+
 import torch
+from safetensors import safe_open
 from torch import nn
 
 from vllm.distributed import (
@@ -72,24 +77,52 @@ class Int4EngramTable(nn.Module):
         if self.host is None:
             self.allocate()
         assert self.host is not None
-        packed, scales, zeros = self.host
+        packed, scales, mins = self.host
         for begin in range(0, self.rows, QUANTIZE_CHUNK_ROWS):
             end = min(self.rows, begin + QUANTIZE_CHUNK_ROWS)
             rows = value[self.vocab_start + begin : self.vocab_start + end]
-            q, s, z = quantize_rows_int4(rows.float(), self.group)
+            q, s, m = quantize_rows_int4(rows.float(), self.group)
             packed[begin:end].copy_(q)
             scales[begin:end].copy_(s)
-            zeros[begin:end].copy_(z)
+            mins[begin:end].copy_(m)
+        self._views = None
+
+    def load_store(self, manifest_path: str, checkpoint_layer: int) -> None:
+        """Pin this rank's rows from a `hy4-engram-int4/v1` store."""
+        manifest = json.load(open(manifest_path))
+        if manifest.get("format") != "hy4-engram-int4/v1" or manifest["dim"] != self.dim:
+            raise ValueError(f"Unsupported Engram store: {manifest_path}")
+        entry = manifest["layers"][str(checkpoint_layer)]
+        if entry["rows"] != self.num_embeddings:
+            raise ValueError(f"Engram store layer {checkpoint_layer} has {entry['rows']} rows")
+        heads = entry["heads"]
+        if (heads[self.head_start]["row_start"], heads[self.head_end - 1]["row_end"]) != (
+            self.vocab_start,
+            self.vocab_end,
+        ):
+            raise ValueError("Engram store head rows disagree with the config")
+        self.group = manifest["group_size"]
+        self.allocate()
+        assert self.host is not None
+        path = os.path.join(os.path.dirname(manifest_path), entry["file"])
+        with safe_open(path, "pt", device="cpu") as f:
+            for name, target in zip(("packed", "scale", "min"), self.host):
+                source = f.get_slice(name)
+                for begin in range(0, self.rows, QUANTIZE_CHUNK_ROWS * 4):
+                    end = min(self.rows, begin + QUANTIZE_CHUNK_ROWS * 4)
+                    target[begin:end].copy_(
+                        source[self.vocab_start + begin : self.vocab_start + end]
+                    )
         self._views = None
 
     def load_dummy(self) -> None:
         if self.host is None:
             self.allocate()
         assert self.host is not None
-        packed, scales, zeros = self.host
+        packed, scales, mins = self.host
         packed.random_(0, 256)
         scales.fill_(0.002)
-        zeros.fill_(7.5)
+        mins.fill_(-0.015)
 
     def tables(self) -> list[torch.Tensor]:
         if self._views is None:
@@ -186,11 +219,11 @@ class Gfx906FlashEngram(nn.Module):
 
     def forward(self, hidden, hashes):
         local = self.multi_head_embedding
-        packed, scales, zeros = local.tables()
+        packed, scales, mins = local.tables()
         x = lookup_norm_int4(
             packed,
             scales,
-            zeros,
+            mins,
             hashes[:, local.head_start : local.head_end],
             local.vocab_start,
             local.vocab_end,
