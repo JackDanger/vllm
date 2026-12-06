@@ -18,6 +18,7 @@ from triton.experimental.gluon.language.amd import cdna3
 
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.gfx906_moe_decode import swiglu
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 from vllm.triton_utils import triton
 
@@ -207,6 +208,7 @@ def prefill_experts(
     topk_ids: torch.Tensor,
     shapes: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     out: torch.Tensor | None = None,
+    clamp_limit: float | None = None,
 ) -> torch.Tensor:
     logger.info_once("gfx906 fast path: register-tiled int4 MoE experts at prefill")
     m, hidden = hidden_states.shape
@@ -227,7 +229,7 @@ def prefill_experts(
     cache1 = torch.empty(pairs, gate_up, dtype=hidden_states.dtype, device=hidden_states.device)
     launch(x, w1, w1_scale, w1_zp, None, *aligned[rows1], top_k, pairs, cache1, shape1, True)
     cache2 = torch.empty(pairs, inter, dtype=hidden_states.dtype, device=hidden_states.device)
-    torch.ops._C.silu_and_mul(cache2, cache1)
+    swiglu(cache2, cache1, clamp_limit)
     cache3 = torch.empty(m, top_k, hidden, dtype=hidden_states.dtype, device=hidden_states.device)
     launch(cache2, w2, w2_scale, w2_zp, weights, *aligned[rows2], 1, pairs,
            cache3.view(pairs, hidden), shape2, False)

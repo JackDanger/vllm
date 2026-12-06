@@ -84,6 +84,14 @@ def decode_experts_fp16_apply(num_pairs: int) -> bool:
     return num_pairs <= MAX_FP16_PAIRS
 
 
+def swiglu(out: torch.Tensor, gate_up: torch.Tensor, clamp_limit: float | None) -> None:
+    """silu(gate) * up, with HYV4's clamp(gate, max) / clamp(up, +-limit) when set."""
+    if clamp_limit is None:
+        torch.ops._C.silu_and_mul(out, gate_up)
+    else:
+        torch.ops._C.silu_and_mul_with_clamp(out, gate_up, clamp_limit, 1.0, 0.0)
+
+
 def decode_experts_apply(num_pairs: int, group_size: int, k: int, n: int) -> bool:
     return (num_pairs <= MAX_PAIRS and group_size in (32, 64, 128)
             and k % group_size == 0 and n % group_size == 0)
@@ -121,6 +129,7 @@ def decode_experts(
     apply_router_weight_on_input: bool,
     group_size: int,
     out: torch.Tensor | None = None,
+    clamp_limit: float | None = None,
 ) -> torch.Tensor:
     logger.info_once("gfx906 fast path: int4 MoE GEMV for up to %d token-expert pairs", MAX_PAIRS)
     m, hidden = hidden_states.shape
@@ -132,7 +141,7 @@ def decode_experts(
     _launch(hidden_states, w1, w1_scale, w1_zp, ids,
             weights if apply_router_weight_on_input else None, top_k, group_size, cache1)
     cache2 = torch.empty(m * top_k, gate_up // 2, dtype=hidden_states.dtype, device=hidden_states.device)
-    torch.ops._C.silu_and_mul(cache2, cache1)
+    swiglu(cache2, cache1, clamp_limit)
     cache3 = torch.empty(m, top_k, hidden, dtype=hidden_states.dtype, device=hidden_states.device)
     _launch(cache2, w2, w2_scale, w2_zp, ids,
             None if apply_router_weight_on_input else weights, 1, group_size, cache3.view(m * top_k, hidden))

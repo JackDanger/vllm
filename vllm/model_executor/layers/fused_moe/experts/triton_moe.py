@@ -721,7 +721,6 @@ class TritonWNA16Experts(TritonExperts):
             and expert_map is None
             and not apply_router_weight_on_input
             and activation == MoEActivation.SILU
-            and self.activation_config.clamp_limit is None
             and self.block_shape is not None
         ):
             w1_zp, w2_zp = self.quant_config.w1_zp, self.quant_config.w2_zp
@@ -730,13 +729,14 @@ class TritonWNA16Experts(TritonExperts):
                 decode_experts(
                     hidden_states, w1, w2, self.w1_scale, self.w2_scale, w1_zp, w2_zp, topk_weights,
                     topk_ids, apply_router_weight_on_input, group_size, out=output,
+                    clamp_limit=self.activation_config.clamp_limit,
                 )
                 return
             if prefill_experts_apply(group_size, hidden_states, w1, w2, self.w1_scale, self.w2_scale,
                                      w1_zp, w2_zp):
                 prefill_experts(
                     hidden_states, w1, w2, self.w1_scale, self.w2_scale, w1_zp, w2_zp, topk_weights,
-                    topk_ids, out=output,
+                    topk_ids, out=output, clamp_limit=self.activation_config.clamp_limit,
                 )
                 return
 
