@@ -294,6 +294,156 @@ def sparse_mla(
     return out
 
 
+@triton.jit
+def _contiguous_pass(
+    acc, m_i, l_i, q_lat, q_pe, cache_ptr, list_ptr, list_first, n_keys,
+    low, position, row_mask, scale,
+    LORA: tl.constexpr, ROPE: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    lora = tl.arange(0, LORA)
+    rope = tl.arange(0, ROPE)
+    columns = tl.arange(0, BLOCK_N)
+    for start in range(0, n_keys, BLOCK_N):
+        live = start + columns < n_keys
+        slot = tl.load(list_ptr + start + columns, mask=live, other=-1)
+        live = live & (slot >= 0)
+        key_position = list_first + start + columns
+        row_live = (
+            live[None, :]
+            & (key_position[None, :] >= low[:, None])
+            & (key_position[None, :] <= position[:, None])
+            & row_mask[:, None]
+        )
+        key = cache_ptr + tl.maximum(slot, 0).to(tl.int64)[:, None] * (LORA + ROPE)
+        kv_lat = tl.load(key + lora[None, :], mask=live[:, None], other=0.0)
+        kv_pe = tl.load(key + LORA + rope[None, :], mask=live[:, None], other=0.0)
+        scores = tl.dot(q_lat, tl.trans(kv_lat)) + tl.dot(q_pe, tl.trans(kv_pe))
+        scores = tl.where(row_live, scores * scale, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+        alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
+        p = tl.where(row_live, tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(kv_lat.dtype), kv_lat)
+        m_i = m_new
+    return acc, m_i, l_i
+
+
+@triton.jit
+def _contiguous_mla_kernel(
+    q_ptr,
+    cache_ptr,
+    indices_ptr,
+    counts_ptr,
+    positions_ptr,
+    sinks_ptr,
+    out_ptr,
+    row_start,
+    row_end,
+    q_stride_t,
+    q_stride_h,
+    indices_stride,
+    out_stride_t,
+    out_stride_h,
+    scale,
+    HEADS: tl.constexpr,
+    LORA: tl.constexpr,
+    ROPE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+):
+    """ROWS consecutive query rows x BLOCK_H heads share one pass over keys.
+
+    Every row selects a contiguous run of positions ending at its own, so the
+    group's keys are the first row's run before the last row's, then the last
+    row's run; each row keeps only keys inside its own run.
+    """
+    first_row = row_start + tl.program_id(0) * ROWS
+    last_row = tl.minimum(first_row + ROWS, row_end) - 1
+    m = tl.arange(0, ROWS * BLOCK_H)
+    row = first_row + m // BLOCK_H
+    head = tl.program_id(1) * BLOCK_H + m % BLOCK_H
+    row_mask = (row <= last_row) & (head < HEADS)
+    lora = tl.arange(0, LORA)
+    rope = tl.arange(0, ROPE)
+    q_row = q_ptr + row.to(tl.int64)[:, None] * q_stride_t + head[:, None] * q_stride_h
+    q_lat = tl.load(q_row + lora[None, :], mask=row_mask[:, None], other=0.0)
+    q_pe = tl.load(q_row + LORA + rope[None, :], mask=row_mask[:, None], other=0.0)
+    position = tl.load(positions_ptr + row, mask=row_mask, other=0)
+    count = tl.load(counts_ptr + row, mask=row_mask, other=0)
+    low = position - count + 1
+    last_count = tl.load(counts_ptr + last_row)
+    last_first = tl.load(positions_ptr + last_row) - last_count + 1
+    first_count = tl.load(counts_ptr + first_row)
+    first_first = tl.load(positions_ptr + first_row) - first_count + 1
+
+    if HAS_SINKS:
+        m_i = tl.load(sinks_ptr + head, mask=row_mask, other=0.0).to(tl.float32)
+        l_i = tl.full((ROWS * BLOCK_H,), 1.0, tl.float32)
+    else:
+        m_i = tl.full((ROWS * BLOCK_H,), float("-inf"), tl.float32)
+        l_i = tl.zeros((ROWS * BLOCK_H,), tl.float32)
+    acc = tl.zeros((ROWS * BLOCK_H, LORA), tl.float32)
+    acc, m_i, l_i = _contiguous_pass(
+        acc, m_i, l_i, q_lat, q_pe, cache_ptr,
+        indices_ptr + first_row.to(tl.int64) * indices_stride, first_first,
+        tl.minimum(first_count, last_first - first_first),
+        low, position, row_mask, scale, LORA, ROPE, BLOCK_N,
+    )
+    acc, m_i, l_i = _contiguous_pass(
+        acc, m_i, l_i, q_lat, q_pe, cache_ptr,
+        indices_ptr + last_row.to(tl.int64) * indices_stride, last_first, last_count,
+        low, position, row_mask, scale, LORA, ROPE, BLOCK_N,
+    )
+    out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
+    tl.store(
+        out_ptr + row.to(tl.int64)[:, None] * out_stride_t + head[:, None] * out_stride_h
+        + lora[None, :],
+        out.to(out_ptr.dtype.element_ty),
+        mask=row_mask[:, None],
+    )
+
+
+def contiguous_mla(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+    positions: torch.Tensor,
+    segments: list[tuple[int, int]],
+    sinks: torch.Tensor | None,
+    scale: float,
+    lora: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """`sparse_mla` for rows whose selections are contiguous runs ending at their
+    own position (window or all-causal), as at prefill.
+
+    Args:
+        positions: `[T]` logical position of each row.
+        segments: `(start, end)` row ranges, each within one request.
+    """
+    num_tokens, heads, width = q.shape
+    if out is None:
+        out = q.new_empty((num_tokens, heads, lora))
+    block_h = min(8, triton.next_power_of_2(heads))
+    rows = max(1, 32 // block_h)
+    for row_start, row_end in segments:
+        if row_end <= row_start:
+            continue
+        _contiguous_mla_kernel[(triton.cdiv(row_end - row_start, rows), triton.cdiv(heads, block_h))](
+            q, cache, indices, counts, positions,
+            sinks if sinks is not None else q, out,
+            row_start, row_end,
+            q.stride(0), q.stride(1), indices.stride(0), out.stride(0), out.stride(1),
+            scale,
+            HEADS=heads, LORA=lora, ROPE=width - lora, BLOCK_H=block_h, ROWS=rows,
+            BLOCK_N=32, HAS_SINKS=sinks is not None, num_warps=4,
+        )
+    return out
+
+
 def sparse_mla_reference(q, cache, indices, counts, sinks, scale, lora):
     """fp32 torch reference of `sparse_mla`, one row at a time."""
     flat = cache.reshape(-1, cache.shape[-1]).float()

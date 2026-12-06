@@ -30,7 +30,12 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 
 from .cache import FlashCache, FlashCacheMetadata
 from .indexer import FlashGfx906Indexer
-from .sparse_mla import sparse_mla, write_latent_cache
+from .sparse_mla import (
+    DECODE_SPLIT_TOKENS,
+    contiguous_mla,
+    sparse_mla,
+    write_latent_cache,
+)
 
 
 def _plain_rope(parameters: dict) -> dict:
@@ -187,15 +192,21 @@ class HYV4FlashGfx906Attention(nn.Module):
 
     def _selected_slots(
         self, meta: FlashCacheMetadata, hidden_states, q_c, positions
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Selected cache slots per row, their counts, and whether every row's
+        selection is a contiguous run ending at its own position."""
         if self.indexer is None:
-            return contiguous_slots(meta, "window", self.sliding_window, self.sliding_window)
+            slots, counts = contiguous_slots(
+                meta, "window", self.sliding_window, self.sliding_window
+            )
+            return slots, counts, True
         selected = self.indexer(hidden_states, q_c, positions)
         if selected is None:
-            return contiguous_slots(meta, "causal", None, self.topk_width)
+            slots, counts = contiguous_slots(meta, "causal", None, self.topk_width)
+            return slots, counts, True
         logical, counts = selected
         requests = meta.token_request[:, None].expand_as(logical)
-        return meta.slots(requests, logical).int(), counts
+        return meta.slots(requests, logical).int(), counts, False
 
     def forward(self, positions, hidden_states):
         num_tokens = hidden_states.shape[0]
@@ -235,20 +246,34 @@ def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, positions, out):
     tokens = meta.num_actual_tokens
     cache = layer.cache.kv_cache
     write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
-    slots, counts = layer._selected_slots(meta, hidden_states, q_c, positions)
+    slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c, positions)
     q_lat = torch.bmm(
         q[:tokens, :, : layer.qk_nope_head_dim].transpose(0, 1), layer.w_uk
     ).transpose(0, 1)
     q_full = torch.cat((q_lat, q_pe[:tokens]), -1).contiguous()
-    latent = sparse_mla(
-        q_full,
-        cache,
-        slots,
-        counts,
-        layer.learnable_sink_param,
-        layer.scaling,
-        layer.kv_lora_rank,
-    )
+    if contiguous and tokens > DECODE_SPLIT_TOKENS:
+        starts = meta.query_start_loc_cpu
+        latent = contiguous_mla(
+            q_full,
+            cache,
+            slots,
+            counts,
+            meta.token_position,
+            [(starts[r], starts[r + 1]) for r in range(meta.num_reqs)],
+            layer.learnable_sink_param,
+            layer.scaling,
+            layer.kv_lora_rank,
+        )
+    else:
+        latent = sparse_mla(
+            q_full,
+            cache,
+            slots,
+            counts,
+            layer.learnable_sink_param,
+            layer.scaling,
+            layer.kv_lora_rank,
+        )
     out[:tokens] = torch.bmm(latent.transpose(0, 1), layer.w_uv).transpose(0, 1)
 
 
