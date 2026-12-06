@@ -336,6 +336,7 @@ class ModelArchConfigConvertorBase:
             "bailing_hybrid_v3_mtp",
             "hy_v4",
             "hy_v4_mtp",
+            "hy_v4_flash",
         ):
             # check is deepseek_v4 model
             if hasattr(self.hf_text_config, "compress_ratios"):

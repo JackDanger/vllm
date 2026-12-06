@@ -110,6 +110,9 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
     hyperclovax="HyperCLOVAXConfig",
     hy_v3="HYV3Config",
     hy_v4="HYV4Config",
+    hy_v4_vl="HYV4VLConfig",
+    hy_v4_flash="HYV4FlashConfig",
+    hy_v4_flash_vl="HYV4FlashVLConfig",
     isaac="IsaacConfig",
     kimi_k2="DeepseekV3Config",  # Kimi K2 uses same architecture as DeepSeek V3
     kimi_linear="KimiLinearConfig",
@@ -200,7 +203,11 @@ def is_rope_parameters_nested(rope_parameters: dict[str, Any]) -> bool:
     # Cannot be nested if rope_parameters is empty
     if not rope_parameters:
         return False
-    return set(rope_parameters.keys()).issubset(ALLOWED_LAYER_TYPES)
+    # Layer types newer than the installed transformers (HYV4 Flash's
+    # deepseek_sparse_attention) still nest whole parameter dicts.
+    return set(rope_parameters.keys()).issubset(ALLOWED_LAYER_TYPES) or all(
+        isinstance(value, dict) for value in rope_parameters.values()
+    )
 
 
 @contextmanager
