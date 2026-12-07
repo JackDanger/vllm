@@ -1,7 +1,9 @@
-"""Softmax top-k MoE routing for decode on gfx906.
+"""Top-k MoE routing on gfx906: softmax (decode), and sigmoid with a selection bias.
 
 vLLM's C++ `topkGating` takes ~18 us per call at 512 experts on gfx906 for one or two tokens. One
-Triton program per token does the softmax and an iterated argmax in registers in a few microseconds.
+Triton program per token does the scoring and an iterated argmax in registers in a few microseconds.
+The sigmoid variant replaces the torch grouped top-k for one expert group (HYV4), which spends
+about eight launches per MoE layer on sigmoid, bias, three topk passes, a gather and the scaling.
 """
 
 import torch
@@ -57,3 +59,86 @@ def topk_softmax(topk_weights, topk_ids, token_expert_indices, gating_output, re
         num_warps=1,
     )
     return topk_weights, topk_ids
+
+
+@triton.jit
+def _topk_sigmoid_bias_kernel(logits_ptr, bias_ptr, weights_ptr, ids_ptr, stride_row, scale,
+                              NUM_EXPERTS: tl.constexpr, TOP_K: tl.constexpr, RENORMALIZE: tl.constexpr,
+                              BLOCK_E: tl.constexpr, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    experts = tl.arange(0, BLOCK_E)
+    valid = experts < NUM_EXPERTS
+    logits = tl.load(logits_ptr + row * stride_row + experts, mask=valid, other=0.0).to(tl.float32)
+    scores = 1.0 / (1.0 + tl.exp(-logits))
+    biased = scores + tl.load(bias_ptr + experts, mask=valid, other=0.0).to(tl.float32)
+    bits = biased.to(tl.int32, bitcast=True)
+    order = (bits ^ ((bits >> 31) | -2147483648)).to(tl.uint32, bitcast=True).to(tl.int64)
+    keys = tl.where(valid, (order << 31) | (0x7FFFFFFF - experts).to(tl.int64), -1)
+    keys = tl.sort(keys, descending=True)
+    slots = tl.arange(0, BLOCK_E)
+    picked = (0x7FFFFFFF - (keys & 0x7FFFFFFF)).to(tl.int32)
+    keep = slots < TOP_K
+    picked_logits = tl.load(logits_ptr + row * stride_row + picked, mask=keep, other=0.0).to(tl.float32)
+    weights = tl.where(keep, 1.0 / (1.0 + tl.exp(-picked_logits)), 0.0)
+    if RENORMALIZE:
+        weights = weights / tl.sum(weights, axis=0)
+    tl.store(ids_ptr + row * TOP_K + slots, picked, mask=keep)
+    tl.store(weights_ptr + row * TOP_K + slots, weights * scale, mask=keep)
+
+
+@triton.jit
+def _router_gemv_kernel(x_ptr, w_ptr, out_ptr, rows, K, stride_x, stride_w, stride_out,
+                        ROWS: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    outputs = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((ROWS, BLOCK_N), tl.float32)
+    tokens = tl.arange(0, ROWS)
+    for k0 in range(0, K, BLOCK_K):
+        depth = k0 + tl.arange(0, BLOCK_K)
+        w = tl.load(w_ptr + outputs[:, None].to(tl.int64) * stride_w + depth[None, :])
+        for t in tl.static_range(ROWS):
+            x = tl.load(x_ptr + t * stride_x + depth, mask=(depth < K) & (t < rows), other=0.0).to(tl.float32)
+            part = tl.sum(w * x[None, :], axis=1)
+            acc += tl.where(tokens[:, None] == t, part[None, :], 0.0)
+    tl.store(out_ptr + tokens[:, None] * stride_out + outputs[None, :], acc, mask=tokens[:, None] < rows)
+
+
+ROUTER_GEMV_MAX_ROWS = 4
+
+
+def router_gemv_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (x.dim() == 2 and x.size(0) <= ROUTER_GEMV_MAX_ROWS and x.dtype == torch.float16
+            and weight.dtype == torch.float32 and weight.is_contiguous() and x.stride(1) == 1
+            and weight.size(1) % 1024 == 0)
+
+
+def router_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """fp32 router logits `x @ weight.T` for a few fp16 rows, each fp32 weight block read once
+    for every row; rocBLAS's fp32 GEMM takes ~30 us for 512 x 3072 at one row on gfx906."""
+    logger.info_once("gfx906 fast path: Triton fp32 router GEMV for up to %d rows", ROUTER_GEMV_MAX_ROWS)
+    rows, k = x.shape
+    out = torch.empty((rows, weight.size(0)), dtype=torch.float32, device=x.device)
+    if rows == 0:
+        return out
+    _router_gemv_kernel[(weight.size(0),)](
+        x, weight, out, rows, k, x.stride(0), weight.stride(0), out.stride(0),
+        ROWS=triton.next_power_of_2(rows), BLOCK_N=1, BLOCK_K=1024, num_warps=2 if rows == 1 else 1,
+    )
+    return out
+
+
+def topk_sigmoid_bias(gating_output, bias, topk, renormalize, routed_scaling_factor):
+    """(weights fp32, ids int32) `[T, topk]`: experts chosen by sigmoid(logits) + bias, weighted by
+    the unbiased sigmoid, renormalized if asked, times `routed_scaling_factor`; torch's grouped
+    top-k with one group, which picks the same experts up to ties, in score order."""
+    logger.info_once("gfx906 fast path: Triton sigmoid top-k routing with selection bias")
+    rows, experts = gating_output.shape
+    weights = torch.empty((rows, topk), dtype=torch.float32, device=gating_output.device)
+    ids = torch.empty((rows, topk), dtype=torch.int32, device=gating_output.device)
+    if rows == 0:
+        return weights, ids
+    _topk_sigmoid_bias_kernel[(rows,)](
+        gating_output, bias, weights, ids, gating_output.stride(0), float(routed_scaling_factor),
+        NUM_EXPERTS=experts, TOP_K=topk, RENORMALIZE=renormalize,
+        BLOCK_E=triton.next_power_of_2(experts), BLOCK_K=triton.next_power_of_2(topk), num_warps=4,
+    )
+    return weights, ids

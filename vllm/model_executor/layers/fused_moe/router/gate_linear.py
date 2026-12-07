@@ -8,7 +8,12 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.fused_moe.router.gfx906_topk_softmax import (
+    router_gemv,
+    router_gemv_applies,
+)
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
@@ -177,6 +182,13 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if (
+            on_gfx906()
+            and self.out_dtype == torch.float32
+            and router_gemv_applies(x, self.weight)
+        ):
+            return router_gemv(x, self.weight), None
+
         # Tier 1: cuteDSL ll_bf16_gemm (SM90+, any dims)
         if self.allow_ll_bf16_gemm and x.shape[0] <= 16 and x.dtype == torch.bfloat16:
             from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (

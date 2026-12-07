@@ -21,8 +21,12 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.model_executor.layers.fused_moe.router.gfx906_topk_softmax import (
+    topk_sigmoid_bias as gfx906_topk_sigmoid_bias,
+)
 from vllm.model_executor.utils import maybe_disable_graph_partition
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 
 
 def fused_grouped_topk(
@@ -323,7 +327,22 @@ class GroupedTopKRouter(BaseRouter):
                 )
             return topk_weights, topk_ids
 
-        # Select grouped_topk implementation
+        if (
+            on_gfx906()
+            and self.num_expert_group == 1
+            and self.scoring_func == "sigmoid"
+            and self.e_score_correction_bias is not None
+            and router_logits.dim() == 2
+            and router_logits.stride(1) == 1
+        ):
+            return gfx906_topk_sigmoid_bias(
+                router_logits,
+                self.e_score_correction_bias.data,
+                self.top_k,
+                self.renormalize,
+                self.routed_scaling_factor,
+            )
+
         if rocm_aiter_ops.is_fused_moe_enabled():
             if not rocm_aiter_ops.is_fusion_moe_shared_experts_enabled():
                 assert self.num_fused_shared_experts == 0
