@@ -17,62 +17,116 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _write_latent_cache_kernel(
-    kv_c_ptr,
-    k_pe_ptr,
+def _write_latent_rows_kernel(
+    kv_ptr,
+    weight_ptr,
+    positions_ptr,
+    cos_sin_ptr,
     slots_ptr,
     cache_ptr,
-    kv_c_stride,
-    k_pe_stride,
+    kv_stride,
+    eps,
+    max_position,
     LORA: tl.constexpr,
-    ROPE: tl.constexpr,
-    BLOCK_LORA: tl.constexpr,
-    BLOCK_ROPE: tl.constexpr,
+    HALF: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + token).to(tl.int64)
     if slot >= 0:
-        row = cache_ptr + slot * (LORA + ROPE)
-        lanes = tl.arange(0, BLOCK_LORA)
-        kv_c = tl.load(kv_c_ptr + token * kv_c_stride + lanes, mask=lanes < LORA)
-        tl.store(row + lanes, kv_c.to(cache_ptr.dtype.element_ty), mask=lanes < LORA)
-        rope = tl.arange(0, BLOCK_ROPE)
-        k_pe = tl.load(k_pe_ptr + token * k_pe_stride + rope, mask=rope < ROPE)
-        tl.store(
-            row + LORA + rope, k_pe.to(cache_ptr.dtype.element_ty), mask=rope < ROPE
-        )
+        lanes = tl.arange(0, LORA)
+        x = tl.load(kv_ptr + token * kv_stride + lanes).to(tl.float32)
+        scale = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / LORA + eps)
+        normed = (x * scale).to(tl.float16).to(tl.float32)
+        weight = tl.load(weight_ptr + lanes).to(tl.float32)
+        row = cache_ptr + slot * (LORA + 2 * HALF)
+        tl.store(row + lanes, (normed * weight).to(cache_ptr.dtype.element_ty))
+        pairs = tl.arange(0, HALF)
+        position = tl.minimum(tl.load(positions_ptr + token), max_position - 1).to(tl.int64)
+        cos = tl.load(cos_sin_ptr + position * 2 * HALF + pairs).to(tl.float32)
+        sin = tl.load(cos_sin_ptr + position * 2 * HALF + HALF + pairs).to(tl.float32)
+        pe = kv_ptr + token * kv_stride + LORA + 2 * pairs
+        even = tl.load(pe).to(tl.float32)
+        odd = tl.load(pe + 1).to(tl.float32)
+        tl.store(row + LORA + 2 * pairs, (even * cos - odd * sin).to(cache_ptr.dtype.element_ty))
+        tl.store(row + LORA + 2 * pairs + 1, (odd * cos + even * sin).to(cache_ptr.dtype.element_ty))
 
 
-def write_latent_cache(
-    kv_c: torch.Tensor, k_pe: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor
+def write_latent_rows(
+    kv: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    slots: torch.Tensor,
+    cache: torch.Tensor,
 ) -> None:
-    """Store each token's `[kv_c | k_pe]` at its cache slot; slot < 0 skips it.
+    """Store each token's latent cache row straight from `kv_a_proj`'s output.
 
-    Args:
-        kv_c: `[T, lora]` normalized latent.
-        k_pe: `[T, rope]` rotated key position part (any trailing unit dims).
-        slots: `[>= T]` int slot of each token.
-        cache: `[blocks, block_size, lora + rope]` latent cache.
+    `kv` `[T, lora + rope]` holds the raw latent and the unrotated key RoPE part;
+    the row written at the token's slot (slot < 0 skips it) is the latent
+    RMS-normalized like vLLM's `rms_norm` (fp32 statistics, fp16 product with the
+    weight), then the RoPE part rotated GPT-J style at the token's position
+    from `cos_sin` (`[max_position, rope]`, cosines then sines).
     """
-    num_tokens = kv_c.shape[0]
+    num_tokens = kv.shape[0]
     if num_tokens == 0:
         return
-    k_pe = k_pe.reshape(num_tokens, -1)
-    lora, rope = kv_c.shape[1], k_pe.shape[1]
-    assert cache.shape[-1] == lora + rope and cache.is_contiguous()
-    assert kv_c.stride(1) == 1 and k_pe.stride(1) == 1
-    _write_latent_cache_kernel[(num_tokens,)](
-        kv_c,
-        k_pe,
-        slots,
-        cache,
-        kv_c.stride(0),
-        k_pe.stride(0),
-        LORA=lora,
-        ROPE=rope,
-        BLOCK_LORA=triton.next_power_of_2(lora),
-        BLOCK_ROPE=triton.next_power_of_2(rope),
-        num_warps=4,
+    lora = norm_weight.shape[0]
+    rope = kv.shape[1] - lora
+    assert cache.shape[-1] == lora + rope and cache.is_contiguous() and kv.stride(1) == 1
+    assert cos_sin.shape[1] == rope and cos_sin.is_contiguous()
+    _write_latent_rows_kernel[(num_tokens,)](
+        kv, norm_weight, positions, cos_sin, slots, cache, kv.stride(0), eps, cos_sin.shape[0],
+        LORA=lora, HALF=rope // 2, num_warps=4,
+    )
+
+
+@triton.jit
+def _rope_query_kernel(
+    q_ptr,
+    positions_ptr,
+    cos_sin_ptr,
+    out_ptr,
+    q_stride_t,
+    q_stride_h,
+    out_stride_t,
+    out_stride_h,
+    max_position,
+    NOPE: tl.constexpr,
+    HEADS: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    heads = tl.arange(0, BLOCK_H)
+    live = heads < HEADS
+    pairs = tl.arange(0, HALF)
+    position = tl.minimum(tl.load(positions_ptr + token), max_position - 1).to(tl.int64)
+    cos = tl.load(cos_sin_ptr + position * 2 * HALF + pairs).to(tl.float32)[None, :]
+    sin = tl.load(cos_sin_ptr + position * 2 * HALF + HALF + pairs).to(tl.float32)[None, :]
+    source = q_ptr + token * q_stride_t + heads[:, None] * q_stride_h + NOPE + 2 * pairs[None, :]
+    even = tl.load(source, mask=live[:, None], other=0.0).to(tl.float32)
+    odd = tl.load(source + 1, mask=live[:, None], other=0.0).to(tl.float32)
+    target = out_ptr + token * out_stride_t + heads[:, None] * out_stride_h + 2 * pairs[None, :]
+    tl.store(target, (even * cos - odd * sin).to(out_ptr.dtype.element_ty), mask=live[:, None])
+    tl.store(target + 1, (odd * cos + even * sin).to(out_ptr.dtype.element_ty), mask=live[:, None])
+
+
+def rope_query(
+    q: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor, nope: int, out: torch.Tensor
+) -> None:
+    """Rotate each head's trailing RoPE part of `q` `[T, H, nope + rope]` GPT-J
+    style at the token's position into `out` `[T, H, rope]` (a column slice of
+    the absorbed query is fine)."""
+    num_tokens, heads, width = q.shape
+    rope = width - nope
+    assert q.stride(2) == 1 and out.stride(2) == 1 and out.shape == (num_tokens, heads, rope)
+    if num_tokens == 0:
+        return
+    _rope_query_kernel[(num_tokens,)](
+        q, positions, cos_sin, out, q.stride(0), q.stride(1), out.stride(0), out.stride(1),
+        cos_sin.shape[0], NOPE=nope, HEADS=heads, HALF=rope // 2,
+        BLOCK_H=triton.next_power_of_2(heads), num_warps=2,
     )
 
 

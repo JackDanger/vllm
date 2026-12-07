@@ -36,8 +36,9 @@ from .selection_snapshot import SelectionSnapshot
 from .sparse_mla import (
     DECODE_SPLIT_TOKENS,
     contiguous_mla,
+    rope_query,
     sparse_mla,
-    write_latent_cache,
+    write_latent_rows,
 )
 
 
@@ -232,28 +233,27 @@ class HYV4FlashGfx906Attention(nn.Module):
         requests = meta.token_request()[:, None].expand_as(logical)
         return meta.slots(requests, logical).int(), counts, False
 
-    def project(self, positions, hidden_states):
-        """Each row's compressed query `q_c`, per-head query `q`, rotated
-        `q_pe`, normalized latent `kv_c` and rotated `k_pe`."""
+    def project(self, hidden_states):
+        """Each row's compressed query `q_c`, per-head query `q` (RoPE part not
+        yet rotated) and raw `kv_a_proj` output `kv` (`[latent | key RoPE]`)."""
         num_tokens = hidden_states.shape[0]
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         q = self.q_b_proj(q_c)[0].view(num_tokens, self.num_local_heads, self.qk_head_dim)
-        kv = self.kv_a_proj_with_mqa(hidden_states)[0]
-        kv_c, k_pe = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), -1)
-        kv_c = self.kv_a_layernorm(kv_c.contiguous())
-        q_pe, k_pe = self.rotary_emb(
-            positions,
-            q[..., self.qk_nope_head_dim :].contiguous(),
-            k_pe.unsqueeze(1).contiguous(),
-        )
-        q_pe = q_pe.view(num_tokens, self.num_local_heads, self.qk_rope_head_dim)
-        return q_c, q, q_pe, kv_c, k_pe
+        return q_c, q, self.kv_a_proj_with_mqa(hidden_states)[0]
 
-    def absorb_query(self, q, q_pe):
+    def write_latent(self, kv, positions, slots, cache):
+        """Normalize, rotate and store each token's latent cache row."""
+        write_latent_rows(
+            kv, self.kv_a_layernorm.weight, self.kv_a_layernorm.variance_epsilon, positions,
+            self.rotary_emb.cos_sin_cache, slots, cache,
+        )
+
+    def absorb_query(self, q, positions):
         """`[T, H, lora + rope]` queries in the absorbed form `sparse_mla` reads."""
         q_full = q.new_empty((q.shape[0], self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim))
         head_projection(q[:, :, : self.qk_nope_head_dim], self.w_uk, q_full[..., : self.kv_lora_rank])
-        q_full[..., self.kv_lora_rank :] = q_pe
+        rope_query(q, positions, self.rotary_emb.cos_sin_cache, self.qk_nope_head_dim,
+                   q_full[..., self.kv_lora_rank :])
         return q_full
 
     def expand_latent(self, latent, gate, out=None):
@@ -270,17 +270,17 @@ class HYV4FlashGfx906Attention(nn.Module):
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
 
     def forward(self, positions, hidden_states):
-        q_c, q, q_pe, kv_c, k_pe = self.project(positions, hidden_states)
+        q_c, q, kv = self.project(hidden_states)
         gate = self.linear_gate(hidden_states)[0]
         out = hidden_states.new_empty(
             hidden_states.shape[0], self.num_local_heads, self.v_head_dim
         )
-        _attend(self, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out)
+        _attend(self, hidden_states, q_c, q, kv, positions, gate, out)
         return self.finish(out)
 
 
 @eager_break_during_capture
-def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out):
+def _attend(layer, hidden_states, q_c, q, kv, positions, gate, out):
     """Write `out` with the layer's gated sparse attention (the latent result
     through W_UV, times sigmoid(gate)); reads per-batch metadata.
 
@@ -300,11 +300,11 @@ def _attend(layer, hidden_states, q_c, q, q_pe, kv_c, k_pe, gate, out):
     tokens = meta.num_actual_tokens
     out[tokens:].zero_()
     cache = layer.cache.kv_cache
-    write_latent_cache(kv_c[:tokens], k_pe[:tokens], meta.slot_mapping, cache)
+    layer.write_latent(kv[:tokens], positions[:tokens], meta.slot_mapping, cache)
     slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c)
     trace.record(f"L{layer.layer_idx}.counts", counts)
     trace.record(f"L{layer.layer_idx}.slots", slots.clamp_min(0))
-    q_full = layer.absorb_query(q[:tokens], q_pe[:tokens])
+    q_full = layer.absorb_query(q[:tokens], positions[:tokens])
     if contiguous and meta.uniform_query_len is None and tokens > DECODE_SPLIT_TOKENS:
         starts = meta.query_start_loc_cpu
         latent = contiguous_mla(
