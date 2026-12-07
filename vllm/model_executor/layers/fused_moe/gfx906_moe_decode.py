@@ -101,7 +101,7 @@ def _launch(x, w, scale, zero, topk_ids, topk_weights, top_k, group_size, out):
     pairs = topk_ids.numel()
     n, k = w.size(1), x.size(1)
     if k >= 1024:
-        block_n, block_k = 16, 512
+        block_n, block_k = (16, 512) if pairs <= 16 else (16, 128)
     else:
         block_n, block_k = (16, 128) if pairs <= 20 else (32, 128) if pairs <= 160 else (64, 128)
     block_k = max(block_k, group_size)
