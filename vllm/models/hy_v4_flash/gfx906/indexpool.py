@@ -74,10 +74,11 @@ class PoolWeights:
 @triton.jit
 def _project(raw_ptr, member_slots, weight_ptr, columns, rows_stride, DIM: tl.constexpr, WIDTH: tl.constexpr):
     acc = tl.zeros((4, WIDTH), tl.float32)
-    for k in range(DIM):
-        x = tl.load(raw_ptr + member_slots * rows_stride + k).to(tl.float32)
-        w = tl.load(weight_ptr + k * DIM + columns)
-        acc += x[:, None] * w[None, :]
+    for k0 in range(0, DIM, 16):
+        depth = k0 + tl.arange(0, 16)
+        x = tl.load(raw_ptr + member_slots[:, None] * rows_stride + depth[None, :]).to(tl.float32)
+        w = tl.load(weight_ptr + depth[:, None] * DIM + columns[None, :])
+        acc += tl.sum(x[:, :, None] * w[None, :, :], axis=1)
     return acc
 
 
@@ -381,3 +382,42 @@ def select_groups(logits: torch.Tensor, slots: torch.Tensor, positions: torch.Te
         RATIO=ratio, BLOCK=triton.next_power_of_2(width), num_warps=4,
     )
     return chosen
+
+
+@triton.jit
+def _prepare_query_kernel(query_ptr, head_weights_ptr, positions_ptr, inverse_ptr, query_out_ptr, weights_out_ptr,
+                          query_stride, weights_stride, weight_scale,
+                          HEADS: tl.constexpr, DIM: tl.constexpr, NOPE: tl.constexpr, HALF: tl.constexpr):
+    token = tl.program_id(0).to(tl.int64)
+    heads = tl.arange(0, HEADS)
+    row = query_ptr + token * query_stride + heads[:, None] * DIM
+    out = query_out_ptr + token * HEADS * DIM + heads[:, None] * DIM
+    nope = tl.arange(0, NOPE)
+    tl.store(out + nope[None, :], tl.load(row + nope[None, :]).to(tl.float32))
+    pairs = tl.arange(0, HALF)
+    angle = tl.load(positions_ptr + token).to(tl.float32) * tl.load(inverse_ptr + pairs)
+    cos, sin = tl.cos(angle)[None, :], tl.sin(angle)[None, :]
+    even = tl.load(row + NOPE + 2 * pairs[None, :]).to(tl.float32)
+    odd = tl.load(row + NOPE + 2 * pairs[None, :] + 1).to(tl.float32)
+    tl.store(out + NOPE + pairs[None, :], even * cos - odd * sin)
+    tl.store(out + NOPE + HALF + pairs[None, :], odd * cos + even * sin)
+    weights = tl.load(head_weights_ptr + token * weights_stride + heads).to(tl.float32)
+    tl.store(weights_out_ptr + token * HEADS + heads, weights * weight_scale)
+
+
+def prepare_query(query: torch.Tensor, head_weights: torch.Tensor, positions: torch.Tensor,
+                  inverse_frequency: torch.Tensor, weight_scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """fp32 indexer queries `[T, H, 128]` rotated like `indexer.rotate_indexer` (nope part, then the
+    RoPE part's even then odd channels rotated at the token's position) and fp32 head weights times
+    `weight_scale`."""
+    tokens, heads, dim = query.shape
+    assert dim == INDEX_DIM and query.stride(2) == 1 and query.stride(1) == dim and head_weights.stride(1) == 1
+    query_out = torch.empty((tokens, heads, dim), dtype=torch.float32, device=query.device)
+    weights_out = torch.empty((tokens, heads), dtype=torch.float32, device=query.device)
+    if tokens:
+        _prepare_query_kernel[(tokens,)](
+            query, head_weights, positions, inverse_frequency, query_out, weights_out,
+            query.stride(0), head_weights.stride(0), weight_scale,
+            HEADS=heads, DIM=dim, NOPE=NOPE_DIM, HALF=HALF_ROPE, num_warps=4,
+        )
+    return query_out, weights_out

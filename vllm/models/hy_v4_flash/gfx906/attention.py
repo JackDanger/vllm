@@ -70,8 +70,7 @@ def contiguous_slots(
     count = torch.where(meta.slot_mapping >= 0, count, 0)
     columns = torch.arange(width, device=position.device)
     logical = torch.where(columns[None] < count[:, None], first[:, None] + columns, -1)
-    requests = meta.token_request()[:, None].expand_as(logical)
-    cached = meta.slots(requests, logical).int(), count.int()
+    cached = meta.slots(meta.token_request(), logical), count.int()
     setattr(meta, key, cached)
     return cached
 
@@ -230,8 +229,7 @@ class HYV4FlashGfx906Attention(nn.Module):
             slots, counts = contiguous_slots(meta, "causal", None, self.topk_width)
             return slots, counts, True
         logical, counts = selected
-        requests = meta.token_request()[:, None].expand_as(logical)
-        return meta.slots(requests, logical).int(), counts, False
+        return meta.slots(meta.token_request(), logical), counts, False
 
     def project(self, hidden_states):
         """Each row's compressed query `q_c`, per-head query `q` (RoPE part not
@@ -302,8 +300,9 @@ def _attend(layer, hidden_states, q_c, q, kv, positions, gate, out):
     cache = layer.cache.kv_cache
     layer.write_latent(kv[:tokens], positions[:tokens], meta.slot_mapping, cache)
     slots, counts, contiguous = layer._selected_slots(meta, hidden_states, q_c)
-    trace.record(f"L{layer.layer_idx}.counts", counts)
-    trace.record(f"L{layer.layer_idx}.slots", slots.clamp_min(0))
+    if trace.DIRECTORY:
+        trace.record(f"L{layer.layer_idx}.counts", counts)
+        trace.record(f"L{layer.layer_idx}.slots", slots.clamp_min(0))
     q_full = layer.absorb_query(q[:tokens], positions[:tokens])
     if contiguous and meta.uniform_query_len is None and tokens > DECODE_SPLIT_TOKENS:
         starts = meta.query_start_loc_cpu

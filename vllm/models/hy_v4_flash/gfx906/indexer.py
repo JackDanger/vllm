@@ -32,6 +32,7 @@ from .indexpool import (
     PoolWeights,
     assemble_selection,
     pool_completed_groups,
+    prepare_query,
     score_groups,
     select_groups,
     write_keys,
@@ -157,10 +158,13 @@ class FlashGfx906Indexer(nn.Module):
             width_groups, chunk = longest, SCORE_CHUNK_TOKENS
         else:
             width_groups, chunk = self.max_groups, tokens
-        query = self.query_projection(q_c[:tokens])[0].view(tokens, self.num_heads, INDEX_DIM)
-        query = rotate_indexer(query, positions, self.rope_dim, self.rope_inverse).contiguous()
-        weights = self.head_weight_projection(hidden_states[:tokens])[0].float()
-        weights = (weights * (self.num_heads**-0.5 * INDEX_DIM**-0.5)).contiguous()
+        query, weights = prepare_query(
+            self.query_projection(q_c[:tokens])[0].view(tokens, self.num_heads, INDEX_DIM),
+            self.head_weight_projection(hidden_states[:tokens])[0],
+            positions,
+            self.rope_inverse,
+            self.num_heads**-0.5 * INDEX_DIM**-0.5,
+        )
         logical, counts = [], []
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)

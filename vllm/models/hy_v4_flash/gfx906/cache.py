@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.triton_utils import tl, triton
+
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -24,6 +26,21 @@ from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 
 
 UNIFORM_MAX_QUERY_LEN = 8
+
+
+@triton.jit
+def _slots_kernel(table_ptr, requests_ptr, logical_ptr, out_ptr, table_stride, logical_stride, width,
+                  block_size, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    inside = columns < width
+    request = tl.load(requests_ptr + row).to(tl.int64)
+    position = tl.load(logical_ptr + row * logical_stride + columns, mask=inside, other=-1).to(tl.int64)
+    live = position >= 0
+    safe = tl.maximum(position, 0)
+    block = tl.load(table_ptr + request * table_stride + safe // block_size, mask=inside & live, other=0)
+    slot = tl.where(live, block.to(tl.int64) * block_size + safe % block_size, -1)
+    tl.store(out_ptr + row * width + columns, slot.to(tl.int32), mask=inside)
 
 
 @dataclass
@@ -69,11 +86,17 @@ class FlashCacheMetadata:
         return cached
 
     def slots(self, requests: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Cache slot of each (request, logical position); -1 where position < 0."""
-        live = positions >= 0
-        safe = positions.clamp_min(0)
-        block = self.block_table[requests, safe // self.block_size].long()
-        return torch.where(live, block * self.block_size + safe % self.block_size, -1)
+        """int32 cache slot of each row's logical positions `[T, W]` (row t in
+        request `requests[t]`); -1 where the position is < 0."""
+        rows, width = positions.shape
+        out = torch.empty((rows, width), dtype=torch.int32, device=positions.device)
+        if rows and width:
+            block = 256
+            _slots_kernel[(rows, triton.cdiv(width, block))](
+                self.block_table, requests, positions, out, self.block_table.stride(0),
+                positions.stride(0), width, self.block_size, BLOCK=block, num_warps=4,
+            )
+        return out
 
 
 class FlashCacheMetadataBuilder(AttentionMetadataBuilder[FlashCacheMetadata]):

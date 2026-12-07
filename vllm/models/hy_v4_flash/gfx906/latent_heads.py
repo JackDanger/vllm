@@ -19,6 +19,7 @@ MAX_ROWS = 32
 BLOCK_T = 16
 BLOCK_K = 64
 BLOCK_N = 64
+NUM_WARPS = 4
 
 
 @triton.jit
@@ -99,5 +100,5 @@ def head_projection(
         x.stride(0), x.stride(1), weight.stride(0), weight.stride(1), out.stride(0), out.stride(1),
         gate.stride(0) if gate is not None else 0,
         K=depth, N=width, BLOCK_T=BLOCK_T, BLOCK_K=BLOCK_K, BLOCK_N=BLOCK_N,
-        GATED=gate is not None, num_warps=4,
+        GATED=gate is not None, num_warps=NUM_WARPS,
     )
