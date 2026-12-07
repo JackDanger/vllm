@@ -1253,6 +1253,7 @@ class VllmConfig:
                     and self.speculative_config.method not in get_args(NgramGPUTypes)
                     and self.speculative_config.method != "draft_model"
                     and self.speculative_config.method != "dspark"
+                    and self.speculative_config.method != "dfly"
                 ):
                     raise ValueError(
                         "Currently, async scheduling is only supported "
