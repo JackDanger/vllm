@@ -463,10 +463,13 @@ class MoERunner(MoERunnerInterface):
 
         Latent MoE output transforms may contain non-linear ops, e.g. RMSNorm.
         TP partial routed outputs must be summed in latent space before such
-        transforms are applied.
+        transforms are applied. A transform marked `commutes_with_reduce`
+        (a plain linear map) is applied to each rank's partial instead, so the
+        routed and shared outputs share the one final all-reduce.
         """
         if (
             self.routed_output_transform is not None
+            and not getattr(self.routed_output_transform, "commutes_with_reduce", False)
             and not self.moe_config.is_sequence_parallel
             and (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
             and not fused_output_is_reduced

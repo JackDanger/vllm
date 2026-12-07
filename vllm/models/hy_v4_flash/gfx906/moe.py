@@ -260,6 +260,7 @@ class HYV4FlashMoE(HYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_up_proj",
             )
+            up.commutes_with_reduce = True
         super().__init__(
             config,
             quant_config=quant_config,
