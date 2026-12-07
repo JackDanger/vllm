@@ -10,6 +10,8 @@ runs and CUDA-graph capture use. Neither synchronizes with the host.
 
 import torch
 
+from vllm.triton_utils import tl, triton
+
 PAD_SLOT = -1
 
 
@@ -96,6 +98,40 @@ def prepare_query(
     )
 
 
+@triton.jit
+def _build_selection_kernel(
+    out_slots_ptr, out_counts_ptr, snapshot_logical_ptr, snapshot_counts_ptr, snapshot_rows_ptr, active_ptr,
+    anchors_ptr, table_ptr, out_stride, snapshot_stride, snapshot_width, table_stride, num_blocks, block_size,
+    window, width, QUERY_WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+):
+    request = tl.program_id(0).to(tl.int64)
+    columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    inside = columns < width
+    live = tl.load(active_ptr + request) != 0
+    anchor = tl.load(anchors_ptr + request).to(tl.int64)
+    row = tl.load(snapshot_rows_ptr + request).to(tl.int64)
+    history_count = tl.where(live, tl.load(snapshot_counts_ptr + row).to(tl.int64), 0)
+    history = tl.load(snapshot_logical_ptr + row * snapshot_stride + columns,
+                      mask=inside & (columns < snapshot_width), other=-1).to(tl.int64)
+    history = tl.where((history >= 0) & (history < anchor - window), history, -1)
+    tail = columns - history_count
+    local = anchor - window + tail
+    local = tl.where((tail >= 0) & (tail < window + QUERY_WIDTH) & (local >= 0), local, -1)
+    logical = tl.where(columns < history_count, history, local)
+    valid = live & (logical >= 0)
+    safe = tl.maximum(logical, 0)
+    block = safe // block_size
+    block_id = tl.load(table_ptr + request * table_stride + tl.minimum(block, num_blocks - 1),
+                       mask=inside & valid, other=0).to(tl.int64)
+    valid = valid & (block < num_blocks) & (block_id != 0)
+    slot = tl.where(valid, block_id * block_size + safe % block_size, -1).to(tl.int32)
+    for step in tl.static_range(QUERY_WIDTH):
+        tl.store(out_slots_ptr + (request * QUERY_WIDTH + step) * out_stride + columns, slot, mask=inside)
+        if tl.program_id(1) == 0:
+            count = tl.where(live, history_count + window + step + 1, 0)
+            tl.store(out_counts_ptr + request * QUERY_WIDTH + step, count.to(out_counts_ptr.dtype.element_ty))
+
+
 def build_selection(
     *,
     out_slots: torch.Tensor,
@@ -112,14 +148,52 @@ def build_selection(
     padded_batch: int,
 ) -> None:
     """Fill one draft layer's cache slots `[padded_batch * query_width, W]`
-    and their counts.
+    and their counts, in one kernel.
 
     Every row of a request shares one packed list: the target's selection at
     the request's snapshot row (positions before `anchor - window`), then the
     `window` positions before `anchor`, then the block `anchor .. anchor + N`.
     Row `k` of the block counts through `anchor + k`, which makes the block
-    causal; -1 inside a count is a hole `sparse_mla` skips.
+    causal; -1 inside a count is a hole `sparse_mla` skips. Slots follow
+    `cache_slots`: -1 past the table or in the null block 0.
     """
+    if padded_batch == 0:
+        return
+    if not out_slots.is_cuda:
+        _build_selection_reference(
+            out_slots=out_slots, out_counts=out_counts, snapshot_logical=snapshot_logical,
+            snapshot_counts=snapshot_counts, snapshot_rows=snapshot_rows, active=active, anchors=anchors,
+            block_table=block_table, block_size=block_size, window=window, query_width=query_width,
+            padded_batch=padded_batch,
+        )
+        return
+    width = out_slots.shape[-1]
+    block = 256
+    assert out_slots.stride(1) == 1 and snapshot_logical.stride(1) == 1
+    _build_selection_kernel[(padded_batch, triton.cdiv(width, block))](
+        out_slots, out_counts, snapshot_logical, snapshot_counts, snapshot_rows, active, anchors,
+        block_table, out_slots.stride(0), snapshot_logical.stride(0), snapshot_logical.shape[1],
+        block_table.stride(0), block_table.shape[1], block_size, window, width,
+        QUERY_WIDTH=query_width, BLOCK=block, num_warps=4,
+    )
+
+
+def _build_selection_reference(
+    *,
+    out_slots: torch.Tensor,
+    out_counts: torch.Tensor,
+    snapshot_logical: torch.Tensor,
+    snapshot_counts: torch.Tensor,
+    snapshot_rows: torch.Tensor,
+    active: torch.Tensor,
+    anchors: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    window: int,
+    query_width: int,
+    padded_batch: int,
+) -> None:
+    """`build_selection` in torch, for tensors off the GPU."""
     width = out_slots.shape[-1]
     rows = snapshot_rows[:padded_batch]
     live = active[:padded_batch]
