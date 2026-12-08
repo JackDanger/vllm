@@ -77,12 +77,12 @@ class HYV4FlashGfx906DecoderLayer(nn.Module):
     def forward(self, positions: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
         dtype = self.act_dtype
         streams = self.hc_attn_layer.prepare_input(streams)
-        x, post = self.hc_attn_layer.pre(streams, dtype)
-        x = self.self_attn(positions, self.input_layernorm(x))
+        x, post = self.hc_attn_layer.pre(streams, dtype, self.input_layernorm)
+        x = self.self_attn(positions, x)
         trace.record(f"L{self.layer_idx}.attn", x)
-        streams = HCLayer.post(x, streams, post)
-        x, post = self.hc_mlp_layer.pre(streams, dtype)
-        x = self.mlp(self.post_attention_layernorm(x))
+        streams, partial = HCLayer.post_into(x, streams, post, self.hc_mlp_layer)
+        x, post = self.hc_mlp_layer.pre(streams, dtype, self.post_attention_layernorm, partial)
+        x = self.mlp(x)
         trace.record(f"L{self.layer_idx}.mlp", x)
         return HCLayer.post(x, streams, post)
 

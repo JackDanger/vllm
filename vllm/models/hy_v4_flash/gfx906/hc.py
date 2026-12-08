@@ -12,7 +12,7 @@ from torch import nn
 
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
-from .ihc_kernels import ihc_post, ihc_pre
+from .ihc_kernels import ihc_post, ihc_pre, post_partials_apply
 
 
 class HCPre(nn.Module):
@@ -35,15 +35,21 @@ class HCPre(nn.Module):
         )
 
     def forward(
-        self, streams: torch.Tensor, out_dtype: torch.dtype
+        self, streams: torch.Tensor, out_dtype: torch.dtype, norm=None, partial=None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`[T, hc, d]` fp32 streams -> (`[T, d]` sub-block input, `[T, hc]` post gates)."""
+        """`[T, hc, d]` fp32 streams -> (`[T, d]` sub-block input, `[T, hc]` post gates); with an
+        RMSNorm `norm`, the input comes back normalized by it. `partial` is the first stage
+        `HCLayer.post` computed for this pre, if it did."""
         if streams.is_cuda:
             return ihc_pre(
                 streams, self.hc_fn.weight, self.hc_scale, self.hc_base,
                 self.magnitude, self.hc_eps, self.norm_eps, out_dtype,
+                norm.weight if norm is not None else None,
+                norm.variance_epsilon if norm is not None else 0.0,
+                partial,
             )
-        return self.forward_native(streams, out_dtype)
+        reduced, post = self.forward_native(streams, out_dtype)
+        return (norm(reduced) if norm is not None else reduced), post
 
     def forward_native(self, streams, out_dtype):
         hc = self.hc_mult
@@ -75,14 +81,23 @@ class HCLayer(nn.Module):
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
         return hidden_states.float()
 
-    def pre(self, streams, out_dtype):
-        return self.hc_pre(streams, out_dtype)
+    def pre(self, streams, out_dtype, norm=None, partial=None):
+        return self.hc_pre(streams, out_dtype, norm, partial)
 
     @staticmethod
     def post(output: torch.Tensor, streams: torch.Tensor, post: torch.Tensor) -> torch.Tensor:
         if streams.is_cuda:
             return ihc_post(output, streams, post)
         return post.unsqueeze(-1) * output.float().unsqueeze(1) + streams
+
+    @staticmethod
+    def post_into(
+        output: torch.Tensor, streams: torch.Tensor, post: torch.Tensor, following: "HCLayer"
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """`post`, plus the first stage of `following`'s pre when a kernel can compute it here."""
+        if streams.is_cuda and post_partials_apply(streams):
+            return ihc_post(output, streams, post, following.hc_pre.hc_fn.weight)
+        return HCLayer.post(output, streams, post), None
 
 
 class HCHead(nn.Module):
