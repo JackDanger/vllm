@@ -181,6 +181,7 @@ class HYV4FlashGfx906Attention(nn.Module):
             vllm_config.cache_config,
             self.kv_lora_rank + self.qk_rope_head_dim,
             torch.get_default_dtype(),
+            sliding_window=self.sliding_window if self.is_window_layer else None,
         )
 
     def _make_indexer(

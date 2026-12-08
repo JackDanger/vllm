@@ -168,7 +168,7 @@ def pool_completed_groups(
     num_tokens = slots.shape[0]
     if num_tokens == 0:
         return
-    assert rows.shape[1] == 2 * INDEX_DIM and ratio == 4
+    assert rows.shape[1] >= 2 * INDEX_DIM and ratio == 4
     _pool_groups_kernel[(num_tokens,)](
         rows, slots, positions, requests, block_table,
         weights.value, weights.gate, weights.ape, weights.norm, weights.inverse_frequency,

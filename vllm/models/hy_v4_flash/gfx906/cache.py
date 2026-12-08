@@ -23,6 +23,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowMLASpec
 
 
 UNIFORM_MAX_QUERY_LEN = 8
@@ -180,11 +181,35 @@ class FlashCacheBackend(DeepseekV32IndexerBackend):
 
 
 class FlashCache(DeepseekV32IndexerCache):
-    """One paged fp16 row per token, owned by a Flash attention or indexer layer."""
+    """One paged fp16 row per token, owned by a Flash attention or indexer layer.
 
-    def __init__(self, prefix: str, cache_config, width: int, dtype: torch.dtype):
+    A window layer's cache (`sliding_window` set) declares a sliding-window
+    spec, so the engine frees its blocks behind the window and only the sparse
+    layers' caches grow with the context.
+    """
+
+    def __init__(
+        self,
+        prefix: str,
+        cache_config,
+        width: int,
+        dtype: torch.dtype,
+        sliding_window: int | None = None,
+    ):
         super().__init__(
             head_dim=width, dtype=dtype, prefix=prefix, cache_config=cache_config
+        )
+        self.sliding_window = sliding_window
+
+    def get_kv_cache_spec(self, vllm_config) -> KVCacheSpec:
+        if self.sliding_window is None:
+            return super().get_kv_cache_spec(vllm_config)
+        return SlidingWindowMLASpec(
+            block_size=self.cache_config.block_size,
+            num_kv_heads=1,
+            head_size=self.head_dim,
+            dtype=self.dtype,
+            sliding_window=self.sliding_window,
         )
 
     def get_attn_backend(self) -> type[AttentionBackend]:

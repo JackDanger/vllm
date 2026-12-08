@@ -12,8 +12,10 @@ and keys to fp8 after an orthonormal Hadamard rotation; gfx906 has no fp8, so
 the dot products here are exact and the rotation, which preserves them, is
 dropped.
 
-Each token's cache row holds `[raw key | pooled key]`; the pooled half is
-written at the slot of a group's last token when that group completes.
+Each token's cache row holds `[raw key | pooled key | padding]`; the pooled
+half is written at the slot of a group's last token when that group completes.
+Rows are `ROW_WIDTH` wide so their page size divides the latent cache's (576),
+which the engine requires once window layers use a sliding-window spec.
 Writes, pooling, scoring and the assembled selection are the kernels in
 `indexpool.py`, shared by prefill and decode.
 """
@@ -39,6 +41,7 @@ from .indexpool import (
 )
 
 SCORE_CHUNK_TOKENS = 256
+ROW_WIDTH = 288
 
 
 def rope_inverse_frequencies(rope_dim, parameters):
@@ -114,7 +117,7 @@ class FlashGfx906Indexer(nn.Module):
         self.k_cache = FlashCache(
             f"{prefix}.k_cache",
             vllm_config.cache_config,
-            2 * INDEX_DIM,
+            ROW_WIDTH,
             torch.get_default_dtype(),
         )
 
@@ -141,7 +144,7 @@ class FlashGfx906Indexer(nn.Module):
         if meta is None:
             return None
         tokens = meta.num_actual_tokens
-        rows = self.k_cache.kv_cache.view(-1, 2 * INDEX_DIM)
+        rows = self.k_cache.kv_cache.view(-1, ROW_WIDTH)
         slots = meta.slot_mapping[:tokens]
         positions = meta.token_position
         requests = meta.token_request()
