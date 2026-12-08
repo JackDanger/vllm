@@ -207,11 +207,12 @@ class HYV4FlashGfx906DFly(nn.Module):
             raise ValueError("DFly target index layers must run their own indexer")
         self._embed = target.embed_input_ids
         self._target_logits = target.compute_logits
-        self._logits_processor = target.logits_processor
         head = copy(target.lm_head)
         head._parameters = dict(head._parameters)
         head.weight = nn.Parameter(target.lm_head.weight.detach().half(), requires_grad=False)
         self.__dict__["_draft_head"] = head
+        self._logits_processor = copy(target.logits_processor)
+        self._logits_processor.head_dtype = None
 
     def forward(
         self,
@@ -250,7 +251,9 @@ class HYV4FlashGfx906DFly(nn.Module):
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Greedy draft tokens from an fp16 copy of the target's head shard: each
         rank's argmax over its vocabulary, then only (value, index) pairs are
-        gathered. The target still verifies with its fp32 head."""
+        gathered. The target still verifies with its fp32 head. The drafter's
+        logits processor has no fp32 head dtype, so the projection takes the
+        skinny fp16 GEMV instead of an fp32-output rocBLAS GEMM four times slower."""
         return self._logits_processor.get_top_tokens(self._draft_head, hidden_states.half())
 
     def process_weights_after_loading(self) -> None:
