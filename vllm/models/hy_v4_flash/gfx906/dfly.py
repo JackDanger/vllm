@@ -67,7 +67,7 @@ class DFlyGfx906Attention(HYV4FlashGfx906Attention):
     def forward(self, positions, hidden_states, cache, slot_mapping, slots, counts):
         """Attend over `slots` of `cache` after writing this block's rows at
         `slot_mapping`; with no cache (memory profiling) the values are zero."""
-        q_c, q, kv = self.project(hidden_states)
+        q_c, q, kv, gate = self.project(hidden_states)
         if cache is None:
             out = hidden_states.new_zeros(
                 hidden_states.shape[0], self.num_local_heads, self.v_head_dim
@@ -83,7 +83,6 @@ class DFlyGfx906Attention(HYV4FlashGfx906Attention):
             self.scaling,
             self.kv_lora_rank,
         )
-        gate = self.linear_gate(hidden_states)[0]
         return self.finish(self.expand_latent(latent, gate))
 
 

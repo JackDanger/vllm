@@ -18,6 +18,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -173,6 +174,8 @@ class HYV4FlashGfx906Attention(nn.Module):
         )
         self.w_uk: torch.Tensor | None = None
         self.w_uv: torch.Tensor | None = None
+        self.input_weight: torch.Tensor | None = None
+        self.input_splits: tuple[int, int, int] = (0, 0, 0)
 
     def _make_cache(self, vllm_config, prefix) -> FlashCache | None:
         """The latent cache this layer owns and registers with the engine."""
@@ -212,6 +215,26 @@ class HYV4FlashGfx906Attention(nn.Module):
         )
         self.w_uk = weight_t[..., : self.qk_nope_head_dim].permute(1, 2, 0).contiguous()
         self.w_uv = weight_t[..., self.qk_nope_head_dim :].transpose(0, 1).contiguous()
+        self._merge_input_projections()
+
+    def _merge_input_projections(self) -> None:
+        """Stack q_a, kv_a and the output gate, the three projections of the layer input, into one
+        weight so a step runs one skinny GEMM for them, and point the three parameters at its rows.
+
+        On gfx906 every graph node also costs idle time when a FULL graph completes, so two fewer
+        nodes per layer matter beyond the GEMMs' own time. Quantized projections keep their own."""
+        layers = (self.q_a_proj, self.kv_a_proj_with_mqa, self.linear_gate)
+        weights = [layer.weight for layer in layers]
+        if any(weight.dtype != self.act_dtype or weight.dim() != 2 for weight in weights):
+            return
+        merged = torch.cat([weight.data for weight in weights], dim=0).contiguous()
+        offset = 0
+        for layer, weight in zip(layers, weights):
+            rows = weight.shape[0]
+            layer.weight.data = merged[offset : offset + rows]
+            offset += rows
+        self.input_weight = merged
+        self.input_splits = tuple(weight.shape[0] for weight in weights)
 
     def _selected_slots(
         self, meta: FlashCacheMetadata, hidden_states, q_c
@@ -234,11 +257,20 @@ class HYV4FlashGfx906Attention(nn.Module):
 
     def project(self, hidden_states):
         """Each row's compressed query `q_c`, per-head query `q` (RoPE part not
-        yet rotated) and raw `kv_a_proj` output `kv` (`[latent | key RoPE]`)."""
+        yet rotated), raw `kv_a_proj` output `kv` (`[latent | key RoPE]`) and the
+        output gate's pre-activation `gate`."""
         num_tokens = hidden_states.shape[0]
-        q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
+        if self.input_weight is not None:
+            q_a, kv, gate = dispatch_unquantized_gemm()(
+                self.q_a_proj, hidden_states, self.input_weight, None
+            ).split(self.input_splits, dim=-1)
+        else:
+            q_a = self.q_a_proj(hidden_states)[0]
+            kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+            gate = self.linear_gate(hidden_states)[0]
+        q_c = self.q_a_layernorm(q_a)
         q = self.q_b_proj(q_c)[0].view(num_tokens, self.num_local_heads, self.qk_head_dim)
-        return q_c, q, self.kv_a_proj_with_mqa(hidden_states)[0]
+        return q_c, q, kv, gate
 
     def write_latent(self, kv, positions, slots, cache):
         """Normalize, rotate and store each token's latent cache row."""
@@ -269,8 +301,7 @@ class HYV4FlashGfx906Attention(nn.Module):
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
 
     def forward(self, positions, hidden_states):
-        q_c, q, kv = self.project(hidden_states)
-        gate = self.linear_gate(hidden_states)[0]
+        q_c, q, kv, gate = self.project(hidden_states)
         out = hidden_states.new_empty(
             hidden_states.shape[0], self.num_local_heads, self.v_head_dim
         )
