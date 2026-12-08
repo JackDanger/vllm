@@ -10,6 +10,10 @@ whichever measured fastest:
   and activations with buffer loads, so its inner loop is loads and dot2 with no address arithmetic;
 - the broadcast dot2 kernel streams each weight tile once for all rows, the fastest at one or two;
 - a tiled `tl.dot` kernel, for the shapes neither dot2 kernel wins.
+
+A large fp32 weight with a few fp32 rows (an fp32 LM head at decode or speculative verify) gets
+rocBLAS's single-precision GEMM at ~320 GB/s; `skinny_fp32_gemv` streams it once for all rows with
+fp32 multiply-adds at ~780-820 GB/s.
 """
 
 import torch
@@ -25,6 +29,60 @@ logger = init_logger(__name__)
 
 MAX_ROWS = 64
 SMALL_K = 512
+FP32_GEMV_MAX_ROWS = 8
+FP32_GEMV_MIN_WEIGHT = 1 << 24
+FP32_GEMV_LAUNCH = {1: (4, 512, 2)}
+FP32_GEMV_DEFAULT_LAUNCH = (8, 512, 1)
+
+
+@triton.jit
+def _fp32_gemv_kernel(x_ptr, w_ptr, y_ptr, m, n, k, stride_x, stride_w, stride_y,
+                      ROWS: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    pid = tl.program_id(0)
+    cols = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    col_mask = cols < n
+    rows = tl.arange(0, ROWS)
+    row_mask = rows < m
+    acc = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
+    for start in range(0, k, BLOCK_K):
+        ks = start + tl.arange(0, BLOCK_K)
+        k_mask = ks < k
+        w = tl.load(w_ptr + cols[:, None] * stride_w + ks[None, :],
+                    mask=col_mask[:, None] & k_mask[None, :], other=0.0)
+        x = tl.load(x_ptr + rows[:, None] * stride_x + ks[None, :],
+                    mask=row_mask[:, None] & k_mask[None, :], other=0.0)
+        acc += tl.sum(x[:, None, :] * w[None, :, :], axis=2)
+    tl.store(y_ptr + rows[:, None] * stride_y + cols[None, :], acc,
+             mask=row_mask[:, None] & col_mask[None, :])
+
+
+def skinny_fp32_gemv_applies(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> bool:
+    return (
+        bias is None
+        and x.dtype == torch.float32
+        and weight.dtype == torch.float32
+        and weight.dim() == 2
+        and weight.stride(1) == 1
+        and weight.numel() >= FP32_GEMV_MIN_WEIGHT
+        and x.numel() // x.size(-1) <= FP32_GEMV_MAX_ROWS
+    )
+
+
+def skinny_fp32_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    logger.info_once("gfx906 fast path: skinny fp32 GEMV for 1-%d rows of a large fp32 weight",
+                     FP32_GEMV_MAX_ROWS)
+    n, k = weight.shape
+    x2 = x.reshape(-1, k)
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    m = x2.shape[0]
+    y = torch.empty(m, n, dtype=torch.float32, device=x.device)
+    block_n, block_k, num_warps = FP32_GEMV_LAUNCH.get(m, FP32_GEMV_DEFAULT_LAUNCH)
+    _fp32_gemv_kernel[(triton.cdiv(n, block_n),)](
+        x2, weight, y, m, n, k, x2.stride(0), weight.stride(0), y.stride(0),
+        ROWS=triton.next_power_of_2(m), BLOCK_N=block_n, BLOCK_K=block_k, num_warps=num_warps,
+    )
+    return y.reshape(*x.shape[:-1], n)
 
 
 @triton.jit
