@@ -105,6 +105,14 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         self.hc_head = HCHead(config, f"{prefix}.hc_head")
         self.num_redundant_experts = 0
         self.init_engram(vllm_config, prefix)
+        self._expert_mapping = fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="gate_proj",
+            ckpt_down_proj_name="down_proj",
+            ckpt_up_proj_name="up_proj",
+            num_experts=self.config.num_experts,
+            num_redundant_experts=0,
+        )
 
     def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
         from vllm.models.hy_v4_flash.common.engram import loads_dummy_weights
@@ -136,15 +144,6 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         return self.embed_tokens(input_ids)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
-        if not hasattr(self, "_expert_mapping"):
-            self._expert_mapping = fused_moe_make_expert_params_mapping(
-                self,
-                ckpt_gate_proj_name="gate_proj",
-                ckpt_down_proj_name="down_proj",
-                ckpt_up_proj_name="up_proj",
-                num_experts=self.config.num_experts,
-                num_redundant_experts=0,
-            )
         return self._expert_mapping
 
     def forward(
