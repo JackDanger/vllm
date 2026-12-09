@@ -12,7 +12,7 @@ while all of this still matches; anything else loads normally and rebuilds it:
   parallel and cache configuration minus the fields in `RUNTIME_FIELDS`, the loader, and the
   versions of the packages in `PACKAGES`;
 - its metadata: the parameter schema, the content hash of every source file that ran during model
-  init and `load_weights`, and the value of every `VLLM_` setting read during them and of any variable
+  init and `load_weights` (except this module, whose file layout `FORMAT_VERSION` covers), and the value of every `VLLM_` setting read during them and of any variable
   naming a path under /models, with that path's file tree (`weight_env`).
 Every rank must have a valid file for any rank to use its own, so ranks never diverge.
 
@@ -83,6 +83,7 @@ RUNTIME_FIELDS = re.compile(
     r"enforce_eager|max_seq_len_to_capture|disable_log|_log_|(^|_)rank$|data_parallel_index"
 )
 RUNTIME_ENV = re.compile(r"PORT|_IP$|ADDR|MASTER|FINGERPRINT|USAGE_STATS|MULTIPROC|OMP_NUM_THREADS|TARGET_DEVICE|LOG|CUDAGRAPH")
+SELF = str(Path(__file__).resolve())
 SOURCE_ROOTS = tuple(
     {str(Path(__file__).resolve().parents[2])}
     | {sysconfig.get_paths()[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")}
@@ -247,6 +248,8 @@ class Plan:
         if metadata is None:
             return False
         for source, digest in json.loads(metadata["files"]).items():
+            if source == SELF:
+                continue
             if not os.path.isfile(source) or _file_digest(source) != digest:
                 logger.info("Rank checkpoint %s predates a change to %s", self.path, source)
                 return False
@@ -458,7 +461,7 @@ def _file_digest(path) -> str:
 
 def _source_digests(files: set[str]) -> dict[str, str]:
     return {path: _file_digest(path) for path in sorted(files)
-            if path.startswith(SOURCE_ROOTS) and os.path.isfile(path)}
+            if path.startswith(SOURCE_ROOTS) and path != SELF and os.path.isfile(path)}
 
 
 def weight_env(name: str) -> bool:

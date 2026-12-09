@@ -252,3 +252,7 @@ def test_only_vllm_settings_and_model_paths_can_invalidate_a_checkpoint(root, mo
     assert rank_checkpoint.weight_env("VLLM_TABLE_DIR") and rank_checkpoint.weight_env("OTHER_TABLE_DIR")
     assert not rank_checkpoint.weight_env("FLASH_ATTENTION_TRITON_AMD_ENABLE")
     assert not rank_checkpoint.weight_env("PATH") and not rank_checkpoint.weight_env("VLLM_NO_USAGE_STATS")
+
+
+def test_the_checkpoint_module_itself_never_invalidates_a_checkpoint():
+    assert rank_checkpoint.SELF not in rank_checkpoint._source_digests({rank_checkpoint.SELF, __file__})
