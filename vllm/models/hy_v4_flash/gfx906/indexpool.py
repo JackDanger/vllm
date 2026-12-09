@@ -20,6 +20,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 INDEX_DIM = 128
+POOL_K_CHUNK = 64
+POOL_WARPS = 1
 NOPE_DIM = 64
 HALF_ROPE = 32
 
@@ -72,10 +74,11 @@ class PoolWeights:
 
 
 @triton.jit
-def _project(raw_ptr, member_slots, weight_ptr, columns, rows_stride, DIM: tl.constexpr, WIDTH: tl.constexpr):
+def _project(raw_ptr, member_slots, weight_ptr, columns, rows_stride, DIM: tl.constexpr, WIDTH: tl.constexpr,
+             K_CHUNK: tl.constexpr):
     acc = tl.zeros((4, WIDTH), tl.float32)
-    for k0 in range(0, DIM, 16):
-        depth = k0 + tl.arange(0, 16)
+    for k0 in range(0, DIM, K_CHUNK):
+        depth = k0 + tl.arange(0, K_CHUNK)
         x = tl.load(raw_ptr + member_slots[:, None] * rows_stride + depth[None, :]).to(tl.float32)
         w = tl.load(weight_ptr + depth[:, None] * DIM + columns[None, :])
         acc += tl.sum(x[:, :, None] * w[None, :, :], axis=1)
@@ -84,9 +87,9 @@ def _project(raw_ptr, member_slots, weight_ptr, columns, rows_stride, DIM: tl.co
 
 @triton.jit
 def _pool_part(raw_ptr, member_slots, value_ptr, gate_ptr, ape_ptr, columns, rows_stride,
-               DIM: tl.constexpr, WIDTH: tl.constexpr):
-    values = _project(raw_ptr, member_slots, value_ptr, columns, rows_stride, DIM, WIDTH)
-    gates = _project(raw_ptr, member_slots, gate_ptr, columns, rows_stride, DIM, WIDTH)
+               DIM: tl.constexpr, WIDTH: tl.constexpr, K_CHUNK: tl.constexpr):
+    values = _project(raw_ptr, member_slots, value_ptr, columns, rows_stride, DIM, WIDTH, K_CHUNK)
+    gates = _project(raw_ptr, member_slots, gate_ptr, columns, rows_stride, DIM, WIDTH, K_CHUNK)
     members = tl.arange(0, 4)
     gates += tl.load(ape_ptr + members[:, None] * DIM + columns[None, :])
     gates = gates - tl.max(gates, axis=0)[None, :]
@@ -114,6 +117,7 @@ def _pool_groups_kernel(
     DIM: tl.constexpr,
     NOPE: tl.constexpr,
     HALF: tl.constexpr,
+    K_CHUNK: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + token).to(tl.int64)
@@ -128,11 +132,11 @@ def _pool_groups_kernel(
         even_cols = NOPE + tl.arange(0, HALF)
         odd_cols = NOPE + HALF + tl.arange(0, HALF)
         nope = _pool_part(rows_ptr, member_slots, value_ptr, gate_ptr, ape_ptr, nope_cols,
-                          rows_stride, DIM, NOPE)
+                          rows_stride, DIM, NOPE, K_CHUNK)
         even = _pool_part(rows_ptr, member_slots, value_ptr, gate_ptr, ape_ptr, even_cols,
-                          rows_stride, DIM, HALF)
+                          rows_stride, DIM, HALF, K_CHUNK)
         odd = _pool_part(rows_ptr, member_slots, value_ptr, gate_ptr, ape_ptr, odd_cols,
-                         rows_stride, DIM, HALF)
+                         rows_stride, DIM, HALF, K_CHUNK)
         square = tl.sum(nope * nope, axis=0) + tl.sum(even * even, axis=0) + tl.sum(odd * odd, axis=0)
         scale = 1.0 / tl.sqrt(square / DIM + eps)
         nope = nope * scale * tl.load(norm_ptr + nope_cols)
@@ -173,7 +177,7 @@ def pool_completed_groups(
         rows, slots, positions, requests, block_table,
         weights.value, weights.gate, weights.ape, weights.norm, weights.inverse_frequency,
         rows.stride(0), block_table.stride(0), block_size, eps,
-        RATIO=ratio, DIM=INDEX_DIM, NOPE=NOPE_DIM, HALF=HALF_ROPE, num_warps=2,
+        RATIO=ratio, DIM=INDEX_DIM, NOPE=NOPE_DIM, HALF=HALF_ROPE, K_CHUNK=POOL_K_CHUNK, num_warps=POOL_WARPS,
     )
 
 
