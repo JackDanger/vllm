@@ -656,8 +656,9 @@ def _evict(directory: Path, prefix: str, key: str) -> None:
 
 
 def _write(path: Path, state: dict[str, torch.Tensor], metadata: dict[str, str]) -> None:
-    """Writes the file through an unnamed temporary file, so a crash leaves nothing behind, and syncs
-    and drops each gigabyte from the page cache as it goes, so the host does not fill with dirty pages."""
+    """Writes the file under a temporary name (a crash's leftover is removed by the stale-temporary
+    sweep) and renames it, syncing and dropping each gigabyte from the page cache as it goes, so the
+    host does not fill with dirty pages."""
     header: dict[str, object] = {"__metadata__": {"format": str(FORMAT_VERSION), **metadata}}
     offset = 0
     for name, tensor in state.items():
@@ -667,7 +668,8 @@ def _write(path: Path, state: dict[str, torch.Tensor], metadata: dict[str, str])
         offset += size
     encoded = json.dumps(header).encode()
     encoded += b" " * (-len(encoded) % 8)
-    descriptor = os.open(path.parent, os.O_TMPFILE | os.O_WRONLY, 0o644)
+    temporary = path.with_name(f".tmp-{path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
         written = synced = 0
 
@@ -695,7 +697,10 @@ def _write(path: Path, state: dict[str, torch.Tensor], metadata: dict[str, str])
                 emit(buffer[:size])
         os.fsync(descriptor)
         os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
-        os.link(f"/proc/self/fd/{descriptor}", path, follow_symlinks=True)
+        os.rename(temporary, path)
+    except BaseException:
+        safe_unlink(temporary)
+        raise
     finally:
         os.close(descriptor)
     _sync_directory(path.parent)
@@ -709,7 +714,7 @@ def _read(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]
         header_length = struct.unpack("<Q", os.pread(descriptor, 8, 0))[0]
         header = json.loads(os.pread(descriptor, header_length, 8))
         base = 8 + header_length
-        staging = torch.empty(STAGING_BYTES, dtype=torch.uint8, pin_memory=True)
+        staging = torch.empty(STAGING_BYTES, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
         buffer = memoryview(staging.numpy())
         for name, tensor in state.items():
             begin, end = header[name]["data_offsets"]

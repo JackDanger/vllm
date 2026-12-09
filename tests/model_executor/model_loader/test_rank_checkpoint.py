@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import os
 import time
 from pathlib import Path
@@ -202,3 +203,39 @@ def test_fingerprint_sees_tied_weights_untied():
     untied.linear2 = nn.Linear(4, 4)
     untied.load_state_dict(tied.state_dict())
     assert rank_checkpoint._fingerprint(tied)["linear2"] != rank_checkpoint._fingerprint(untied)["linear2"]
+
+
+def build_then_read(key_dir: Path, change=None) -> tuple[Plan, Toy]:
+    torch.manual_seed(0)
+    built = Toy()
+    plan = Plan(key_dir, STEM, 0, KEY)
+    state = rank_checkpoint._unique_state(built)
+    plan._build(built, state, rank_checkpoint._schema_hash(state), rank_checkpoint.Recording())
+    fresh = Toy()
+    if change:
+        change(fresh)
+    metadata = rank_checkpoint._metadata(plan.path)
+    plan._restore(fresh, rank_checkpoint._unique_state(fresh), json.loads(metadata["fingerprint"]))
+    return plan, fresh
+
+
+def test_a_read_that_matches_the_build_is_verified_once(key_dir):
+    plan, fresh = build_then_read(key_dir)
+    assert plan.verified.exists() and not plan.refused(0).exists()
+    marker = plan.verified.read_text()
+    metadata = rank_checkpoint._metadata(plan.path)
+    plan._restore(fresh, rank_checkpoint._unique_state(fresh), json.loads(metadata["fingerprint"]))
+    assert plan.verified.read_text() == marker
+
+
+def test_a_read_missing_state_is_refused_and_its_files_deleted(key_dir):
+    def lose_the_table(model):
+        model.table = {"rows": torch.zeros(6, dtype=torch.int64)}
+
+    with pytest.raises(RuntimeError, match="refused"):
+        build_then_read(key_dir, lose_the_table)
+    plan = Plan(key_dir, STEM, 0, KEY)
+    refused = json.loads(plan.refused(0).read_text())
+    assert refused["first_differing"] == ["<model>"]
+    assert not plan.path.exists() and not plan.verified.exists()
+    assert not plan.usable()
