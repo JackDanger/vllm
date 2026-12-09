@@ -281,6 +281,7 @@ class HYV4FlashForCausalLMMixin(nn.Module):
         finally:
             self._weight_loading_depth -= 1
             if outermost:
+                self.model.loaded_parts.clear()
                 self._seen_weights.clear()
                 self._loaded_weights.clear()
 
