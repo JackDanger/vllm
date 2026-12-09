@@ -267,10 +267,10 @@ def _gather_block_tables_kernel(
     src_block_table_ptr = _load_ptr(src_block_table_ptrs + group_id, tl.int32)
     src_row_ptr = src_block_table_ptr + req_idx * stride
 
-    for i in tl.range(0, num_blocks, BLOCK_SIZE):
+    for i in tl.range(0, max_num_blocks, BLOCK_SIZE):
         offset = i + tl.arange(0, BLOCK_SIZE)
-        block_ids = tl.load(src_row_ptr + offset, mask=offset < num_blocks)
-        tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
+        block_ids = tl.load(src_row_ptr + offset, mask=offset < num_blocks, other=0)
+        tl.store(dst_row_ptr + offset, block_ids, mask=offset < max_num_blocks)
 
 
 @triton.jit
