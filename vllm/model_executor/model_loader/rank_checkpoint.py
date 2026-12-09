@@ -25,6 +25,9 @@ the start, after which this model and key always load normally. To retry after a
 `rank_checkpoint_extras()` returns it as tensors and `restore_rank_checkpoint_extras(extras)`
 applies it on a read.
 
+Configuration objects a module holds are fingerprinted by type only: the key covers every field that can
+change weights, and runtime fields such as memory utilization must not refuse a file.
+
 Drafters and other secondary models, and every loader but `DefaultModelLoader`, load normally.
 `/models/_cache/DISABLED` is the incident brake: while it exists every start loads normally and
 says so loudly. Deletes are confined by `safe_unlink`: regular files directly inside a key
@@ -74,7 +77,7 @@ STAGING_BYTES = 256 << 20
 SYNC_BYTES = 1 << 30
 WALK_DEPTH = 4
 CONFIG_DEPTH = 8
-OPAQUE_MODULES = ("triton", "torch")
+OPAQUE_MODULES = ("triton", "torch", "vllm.config", "transformers")
 PATH_TREE_LIMIT = 10_000
 PACKAGES = ("torch", "transformers", "safetensors", "triton", "compressed-tensors", "numpy")
 RUNTIME_FIELDS = re.compile(
