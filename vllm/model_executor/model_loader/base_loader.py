@@ -44,6 +44,8 @@ class BaseModelLoader(ABC):
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
         """Load a model with the given configurations."""
+        from vllm.model_executor.model_loader import rank_checkpoint
+
         device_config = vllm_config.device_config
         load_config = vllm_config.load_config
         load_device = (
@@ -62,7 +64,12 @@ class BaseModelLoader(ABC):
             log_model_inspection(model)
 
             logger.debug("Loading weights on %s ...", load_device)
-            self.load_weights(model, model_config)
+            if rank_checkpoint.applies(model):
+                rank_checkpoint.load_or_build(
+                    model, model_config, lambda: self.load_weights(model, model_config)
+                )
+            else:
+                self.load_weights(model, model_config)
 
             # Log peak GPU memory after loading weights. This is needed
             # to have test coverage on peak memory for online quantization.
@@ -79,6 +86,7 @@ class BaseModelLoader(ABC):
                 finalize_layerwise_processing(model, model_config)
 
             process_weights_after_loading(model, model_config, target_device)
+            rank_checkpoint.log_fingerprint(model)
 
         return model.eval()
 

@@ -255,6 +255,18 @@ class HYV4FlashGfx906ForCausalLM(HYV4FlashForCausalLMMixin, nn.Module):
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
 
+    def rank_checkpoint_extras(self) -> dict[str, torch.Tensor]:
+        """What `load_weights` sets outside parameters: the Engram token map, which `load_lookup`
+        turns into the hash's non-persistent buffers and sizes."""
+        hashing = self.model.engram_hash
+        if hashing is None or hashing.layout.lookup_table is None:
+            return {}
+        return {"engram_lookup_table": torch.from_numpy(hashing.layout.lookup_table.copy())}
+
+    def restore_rank_checkpoint_extras(self, extras: dict[str, torch.Tensor]) -> None:
+        if "engram_lookup_table" in extras:
+            self.model.engram_hash.load_lookup(extras["engram_lookup_table"])
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         with self.weight_loading_session():
             loaded = AutoWeightsLoader(self).load_weights(
