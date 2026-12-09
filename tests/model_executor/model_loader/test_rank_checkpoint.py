@@ -192,7 +192,7 @@ def test_fingerprint_is_equal_for_equal_state_and_names_the_module_that_differs(
     second.table["rows"][2] = 9
     differing = {name for name, digest in rank_checkpoint._fingerprint(second).items()
                  if rank_checkpoint._fingerprint(first)[name] != digest}
-    assert differing == {"<model>"}
+    assert differing == {"<model>::pad_id", "<model>::table"}
 
 
 def test_fingerprint_sees_tied_weights_untied():
@@ -202,7 +202,8 @@ def test_fingerprint_sees_tied_weights_untied():
     untied = Toy()
     untied.linear2 = nn.Linear(4, 4)
     untied.load_state_dict(tied.state_dict())
-    assert rank_checkpoint._fingerprint(tied)["linear2"] != rank_checkpoint._fingerprint(untied)["linear2"]
+    key = "linear2::param.weight"
+    assert rank_checkpoint._fingerprint(tied)[key] != rank_checkpoint._fingerprint(untied)[key]
 
 
 def build_then_read(key_dir: Path, change=None) -> tuple[Plan, Toy]:
@@ -236,6 +237,6 @@ def test_a_read_missing_state_is_refused_and_its_files_deleted(key_dir):
         build_then_read(key_dir, lose_the_table)
     plan = Plan(key_dir, STEM, 0, KEY)
     refused = json.loads(plan.refused(0).read_text())
-    assert refused["first_differing"] == ["<model>"]
+    assert refused["first_differing"] == ["<model>::table"]
     assert not plan.path.exists() and not plan.verified.exists()
     assert not plan.usable()

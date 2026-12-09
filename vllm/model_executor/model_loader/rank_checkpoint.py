@@ -19,7 +19,7 @@ Every rank must have a valid file for any rank to use its own, so ranks never di
 Proof: a building start stores a fingerprint of every module's state after `load_weights`
 (parameters, all buffers, tensor and plain attributes, nested containers, which tensors alias
 which). The first start that reads the file recomputes it; a match writes `<file>.verified`, and a
-mismatch writes `<name>.refused` naming the modules that differ, deletes the rank files and fails
+mismatch writes `<name>.refused` naming the module members that differ, deletes the rank files and fails
 the start, after which this model and key always load normally. To retry after a fix, delete the
 `.refused` file. State `load_weights` sets outside parameters and buffers is the model's to declare:
 `rank_checkpoint_extras()` returns it as tensors and `restore_rank_checkpoint_extras(extras)`
@@ -60,7 +60,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 ROOT = Path("/models/_cache")
 DISABLED = "DISABLED"
 LOCK = ".lock"
@@ -298,17 +298,17 @@ class Plan:
             if differing:
                 _write_json(self.refused(self.rank), {
                     "model_class": type(model).__name__, "rank": self.rank, "key": self.key,
-                    "modules_differing": len(differing), "first_differing": differing[:50],
+                    "members_differing": len(differing), "first_differing": differing[:50],
                     "refused_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         if _all_ranks(not differing):
             if not already:
-                _write_json(self.verified, {"file": identity, "modules": len(expected)})
-                logger.info("Rank checkpoint %s VERIFIED: the fingerprint of %d modules matches the build",
+                _write_json(self.verified, {"file": identity, "members": len(expected)})
+                logger.info("Rank checkpoint %s VERIFIED: the fingerprint of %d module members matches the build",
                             self.path, len(expected))
             return
         self._delete_own()
         logger.error("RANK CHECKPOINT REFUSED for %s: the state read back differs from the build in %d "
-                     "modules (first: %s). The rank files are deleted and this model and key load normally "
+                     "module members (first: %s). The rank files are deleted and this model and key load normally "
                      "from now on; failing this start.", type(model).__name__, len(differing), differing[:5])
         raise RuntimeError("rank checkpoint refused; restart to load normally")
 
@@ -515,19 +515,18 @@ def _schema_hash(state: dict[str, torch.Tensor]) -> str:
 
 
 def _fingerprint(model: nn.Module) -> dict[str, str]:
-    """A digest per module of its whole state: parameters, all buffers, plain and tensor attributes
-    and the containers and objects holding them, and which tensor each aliases."""
+    """A digest per module member (`<module>::<member>`) of the model's whole state: parameters,
+    all buffers, plain and tensor attributes and the containers and objects holding them, and which
+    tensor each aliases."""
     aliases: dict[tuple, str] = {}
     result = {}
     for module_name, module in model.named_modules():
-        digest = hashlib.sha256()
         members = [("param." + name, value) for name, value in module._parameters.items()]
         members += [("buffer." + name, value) for name, value in module._buffers.items()]
         members += [(name, value) for name, value in vars(module).items() if name not in _MODULE_INTERNALS]
         for name, value in sorted(members, key=lambda item: item[0]):
-            digest.update(name.encode())
-            digest.update(_digest(value, f"{module_name}.{name}", aliases, 0, set()).encode())
-        result[module_name or "<model>"] = digest.hexdigest()[:16]
+            digest = _digest(value, f"{module_name}.{name}", aliases, 0, set())
+            result[f"{module_name or '<model>'}::{name}"] = hashlib.sha256(digest.encode()).hexdigest()[:16]
     torch.cuda.empty_cache()
     return result
 
