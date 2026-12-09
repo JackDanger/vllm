@@ -3,7 +3,9 @@
 gfx906 boards on PCIe without working P2P or HIP IPC fall back to NCCL's host-staged path, which
 costs ~33-56 us per decode-sized collective. Here every rank's kernel writes its partial straight
 into one host buffer mapped into all ranks, publishes a per-block epoch flag at system scope, waits
-for the other ranks' flags and sums all partials. Slots alternate by epoch parity, so a rank that
+for every rank's flag and sums all partials in rank order. It polls all ranks' flags with one vector of
+atomics and reads all their partials with one load, since one rank after another cost a PCIe round
+trip each (28 against 24 us for a 4-row verify). Slots alternate by epoch parity, so a rank that
 races ahead into the next collective cannot overwrite data a slower rank is still reading.
 
 Each block is one wave, so the release on its flag orders every store the block made. Flags are
@@ -68,9 +70,9 @@ def _atomic_read(slot_ptr, block, n, BLOCK: tl.constexpr):
 
 @triton.jit
 def _host_all_reduce_kernel(inp_ptr, out_ptr, data_ptr, flag_ptr, epoch_ptr, retries_ptr, n, rank,
-                            WORLD: tl.constexpr, MAX_ELEMS: tl.constexpr, MAX_BLOCKS: tl.constexpr,
-                            FLAG_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
-                            SPIN_LIMIT: tl.constexpr, RETRY_LIMIT: tl.constexpr):
+                                     WORLD: tl.constexpr, WORLD_POW2: tl.constexpr, MAX_ELEMS: tl.constexpr,
+                                     MAX_BLOCKS: tl.constexpr, FLAG_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
+                                     SPIN_LIMIT: tl.constexpr, RETRY_LIMIT: tl.constexpr):
     block = tl.program_id(0)
     epoch = tl.load(epoch_ptr + block) + 1
     offs = block * BLOCK + tl.arange(0, BLOCK)
@@ -83,26 +85,43 @@ def _host_all_reduce_kernel(inp_ptr, out_ptr, data_ptr, flag_ptr, epoch_ptr, ret
     word = (tag << 32) | (_checksum(mine) & 0xFFFFFFFF)
     tl.atomic_xchg(flag_ptr + (rank * MAX_BLOCKS + block) * FLAG_STRIDE + parity, word,
                    sem="release", scope="sys")
+    peers = tl.arange(0, WORLD_POW2)
+    peer_mask = peers < WORLD
+    flags = flag_ptr + (peers * MAX_BLOCKS + block) * FLAG_STRIDE + parity
+    nothing = tl.zeros((WORLD_POW2,), dtype=tl.int64)
+    seen = tl.where(peer_mask, tl.atomic_add(flags, nothing, mask=peer_mask, sem="acquire", scope="sys"),
+                    tag << 32)
+    spins = 0
+    while (tl.sum((((seen >> 32) & 0xFFFFFFFF) != tag).to(tl.int32), axis=0) > 0) & (spins < SPIN_LIMIT):
+        seen = tl.where(peer_mask, tl.atomic_add(flags, nothing, mask=peer_mask, sem="acquire", scope="sys"),
+                        tag << 32)
+        spins += 1
+    if tl.sum((((seen >> 32) & 0xFFFFFFFF) != tag).to(tl.int32), axis=0) > 0:
+        _trap(spins)
+    want = seen & 0xFFFFFFFF
+    rows = slots + peers[:, None] * MAX_ELEMS + offs[None, :]
+    row_mask = peer_mask[:, None] & mask[None, :]
+    parts = tl.load(rows, mask=row_mask, other=0.0, cache_modifier=".cv")
+    sums = tl.sum(parts.to(tl.int16, bitcast=True).to(tl.int32), axis=1).to(tl.int64)
+    bad = ((sums & 0xFFFFFFFF) != want) & peer_mask
+    tries = 0
+    while (tl.sum(bad.to(tl.int32), axis=0) > 0) & (tries < RETRY_LIMIT):
+        tl.atomic_add(retries_ptr, 1)
+        pairs = block * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
+        words = (slots.to(tl.pointer_type(tl.int32)) + peers[:, None] * (MAX_ELEMS // 2) + pairs[None, :])
+        v = tl.atomic_add(words, tl.zeros((WORLD_POW2, BLOCK // 2), dtype=tl.int32),
+                          mask=peer_mask[:, None] & (pairs * 2 < n)[None, :], sem="acquire", scope="sys")
+        low = (v & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
+        high = ((v >> 16) & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
+        parts = tl.where(row_mask, tl.reshape(tl.join(low, high), (WORLD_POW2, BLOCK)), 0.0)
+        sums = tl.sum(parts.to(tl.int16, bitcast=True).to(tl.int32), axis=1).to(tl.int64)
+        bad = ((sums & 0xFFFFFFFF) != want) & peer_mask
+        tries += 1
+    if tl.sum(bad.to(tl.int32), axis=0) > 0:
+        _trap(tries)
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for peer in tl.static_range(WORLD):
-        flag = flag_ptr + (peer * MAX_BLOCKS + block) * FLAG_STRIDE + parity
-        seen = tl.atomic_add(flag, 0, sem="acquire", scope="sys")
-        spins = 0
-        while ((seen >> 32) & 0xFFFFFFFF != tag) & (spins < SPIN_LIMIT):
-            seen = tl.atomic_add(flag, 0, sem="acquire", scope="sys")
-            spins += 1
-        if (seen >> 32) & 0xFFFFFFFF != tag:
-            _trap(spins)
-        want = seen & 0xFFFFFFFF
-        part = tl.load(slots + peer * MAX_ELEMS + offs, mask=mask, other=0.0, cache_modifier=".cv")
-        tries = 0
-        while ((_checksum(part) & 0xFFFFFFFF) != want) & (tries < RETRY_LIMIT):
-            tl.atomic_add(retries_ptr, 1)
-            part = _atomic_read(slots + peer * MAX_ELEMS, block, n, BLOCK)
-            tries += 1
-        if (_checksum(part) & 0xFFFFFFFF) != want:
-            _trap(tries)
-        acc += part.to(tl.float32)
+        acc += tl.sum(tl.where(peers[:, None] == peer, parts, 0.0).to(tl.float32), axis=0)
     tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
     tl.store(epoch_ptr + block, epoch)
 
@@ -175,8 +194,9 @@ class HostAllReduce:
         n = inp.numel()
         _host_all_reduce_kernel[(triton.cdiv(n, BLOCK),)](
             inp, out, self._data, self._flags, self.epochs, self.retries, n, self.rank,
-            WORLD=self.world_size, MAX_ELEMS=MAX_ELEMS, MAX_BLOCKS=MAX_BLOCKS,
-            FLAG_STRIDE=FLAG_STRIDE, BLOCK=BLOCK, SPIN_LIMIT=SPIN_LIMIT, RETRY_LIMIT=RETRY_LIMIT, num_warps=1,
+            WORLD=self.world_size, WORLD_POW2=triton.next_power_of_2(self.world_size), MAX_ELEMS=MAX_ELEMS,
+            MAX_BLOCKS=MAX_BLOCKS, FLAG_STRIDE=FLAG_STRIDE, BLOCK=BLOCK, SPIN_LIMIT=SPIN_LIMIT,
+            RETRY_LIMIT=RETRY_LIMIT, num_warps=1,
         )
         return out
 
