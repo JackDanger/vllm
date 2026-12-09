@@ -35,7 +35,7 @@ from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
-MAX_ELEMS = 16384
+MAX_ELEMS = 32 * 3072
 BLOCK = 1024
 SPIN_LIMIT = 1_000_000_000
 RETRY_LIMIT = 100_000
