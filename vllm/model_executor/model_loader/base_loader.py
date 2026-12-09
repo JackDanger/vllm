@@ -52,8 +52,10 @@ class BaseModelLoader(ABC):
             device_config.device if load_config.device is None else load_config.device
         )
         target_device = torch.device(load_device)
+        checkpoint = rank_checkpoint.plan(self, vllm_config, model_config)
+        build = checkpoint is not None and not checkpoint.expect_hit
         with set_default_torch_dtype(model_config.dtype):
-            with target_device:
+            with rank_checkpoint.recording(build) as init, target_device:
                 model = initialize_model(
                     vllm_config=vllm_config,
                     model_config=model_config,
@@ -64,9 +66,9 @@ class BaseModelLoader(ABC):
             log_model_inspection(model)
 
             logger.debug("Loading weights on %s ...", load_device)
-            if rank_checkpoint.applies(model):
-                rank_checkpoint.load_or_build(
-                    model, model_config, lambda: self.load_weights(model, model_config)
+            if checkpoint is not None:
+                checkpoint.load(
+                    model, init, lambda: self.load_weights(model, model_config)
                 )
             else:
                 self.load_weights(model, model_config)

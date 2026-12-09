@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import time
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+from vllm.model_executor.model_loader import rank_checkpoint
+from vllm.model_executor.model_loader.rank_checkpoint import Plan, UnsafeDelete, safe_unlink
+
+KEY = "0123456789abcdef0123"
+OTHER_KEY = "fedcba9876543210fedc"
+STEM = "ToyForCausalLM-tp4-pp1"
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch) -> Path:
+    cache = tmp_path / "models" / "_cache"
+    cache.mkdir(parents=True)
+    monkeypatch.setattr(rank_checkpoint, "ROOT", cache)
+    return cache
+
+
+@pytest.fixture
+def key_dir(root) -> Path:
+    directory = root / "toy-model-0badf00d"
+    directory.mkdir()
+    return directory
+
+
+def cache_name(rank: int = 0, key: str = KEY) -> str:
+    return f"{STEM}-rank{rank}-{key}.safetensors"
+
+
+def touch(path: Path, age_seconds: float = 0) -> Path:
+    path.write_bytes(b"x")
+    if age_seconds:
+        moment = time.time() - age_seconds
+        os.utime(path, (moment, moment))
+    return path
+
+
+def test_deletes_a_cache_file_in_a_key_directory(key_dir):
+    path = touch(key_dir / cache_name())
+    safe_unlink(path)
+    assert not path.exists()
+
+
+def test_deleting_a_missing_cache_file_is_a_no_op(key_dir):
+    safe_unlink(key_dir / cache_name())
+
+
+def test_refuses_a_symlink_named_like_a_cache_file(key_dir, tmp_path):
+    target = touch(tmp_path / "weights.safetensors")
+    link = key_dir / cache_name()
+    link.symlink_to(target)
+    with pytest.raises(UnsafeDelete, match="not a regular file"):
+        safe_unlink(link)
+    assert link.is_symlink() and target.exists()
+
+
+def test_refuses_a_directory_named_like_a_cache_file(key_dir):
+    directory = key_dir / cache_name()
+    directory.mkdir()
+    touch(directory / "model-00001-of-00002.safetensors")
+    with pytest.raises(UnsafeDelete, match="not a regular file"):
+        safe_unlink(directory)
+    assert directory.is_dir()
+
+
+def test_refuses_a_name_that_is_not_a_cache_file(key_dir):
+    for name in ("config.json", "model-00001-of-00015.safetensors", ".lock", "DISABLED",
+                 f"{STEM}-rank0-{KEY}.refused", f"{cache_name()}.bak", ".tmp-anything"):
+        path = touch(key_dir / name)
+        with pytest.raises(UnsafeDelete, match="is not a cache file"):
+            safe_unlink(path)
+        assert path.exists()
+
+
+def test_refuses_a_file_directly_in_the_root(root):
+    path = touch(root / cache_name())
+    with pytest.raises(UnsafeDelete, match="not directly inside"):
+        safe_unlink(path)
+    assert path.exists()
+
+
+def test_refuses_a_file_nested_below_a_key_directory(key_dir):
+    nested = key_dir / "sub-00000000"
+    nested.mkdir()
+    path = touch(nested / cache_name())
+    with pytest.raises(UnsafeDelete, match="not directly inside"):
+        safe_unlink(path)
+    assert path.exists()
+
+
+def test_refuses_a_directory_not_named_like_a_key_directory(root):
+    directory = root / "hy4-flash-w4a16"
+    directory.mkdir()
+    path = touch(directory / cache_name())
+    with pytest.raises(UnsafeDelete, match="not named like a key directory"):
+        safe_unlink(path)
+    assert path.exists()
+
+
+def test_refuses_a_key_directory_that_resolves_outside_the_root(root, tmp_path):
+    outside = tmp_path / "models" / "_retired" / "Qwen-0badf00d"
+    outside.mkdir(parents=True)
+    source = touch(outside / cache_name())
+    (root / "escape-0badf00d").symlink_to(outside)
+    with pytest.raises(UnsafeDelete, match="not directly inside"):
+        safe_unlink(root / "escape-0badf00d" / cache_name())
+    assert source.exists()
+
+
+def test_refuses_a_parent_path_that_climbs_out_of_the_root(key_dir, tmp_path):
+    sibling = tmp_path / "models" / "Qwen-0badf00d"
+    sibling.mkdir(parents=True)
+    source = touch(sibling / cache_name())
+    with pytest.raises(UnsafeDelete, match="not directly inside"):
+        safe_unlink(key_dir / ".." / ".." / "Qwen-0badf00d" / cache_name())
+    assert source.exists()
+
+
+def test_refuses_a_fifo_named_like_a_cache_file(key_dir):
+    path = key_dir / cache_name()
+    os.mkfifo(path)
+    with pytest.raises(UnsafeDelete, match="not a regular file"):
+        safe_unlink(path)
+    assert path.exists()
+
+
+def test_eviction_removes_only_this_ranks_other_keys_and_stale_temporaries(key_dir):
+    current = touch(key_dir / cache_name())
+    current_marker = touch(key_dir / f"{cache_name()}.verified")
+    old = touch(key_dir / cache_name(key=OTHER_KEY))
+    old_marker = touch(key_dir / f"{cache_name(key=OTHER_KEY)}.verified")
+    other_rank = touch(key_dir / cache_name(rank=1, key=OTHER_KEY))
+    refused = touch(key_dir / f"{STEM}-rank0-{OTHER_KEY}.refused")
+    lock = touch(key_dir / ".lock")
+    stale = touch(key_dir / f".tmp-{cache_name(rank=2)}.verified-12-0badf00d", age_seconds=5 * 3600)
+    fresh = touch(key_dir / f".tmp-{cache_name(rank=3)}.verified-12-0badf00d")
+    unrelated = touch(key_dir / "notes.txt")
+    rank_checkpoint._evict(key_dir, f"{STEM}-rank0-", KEY)
+    assert not old.exists() and not old_marker.exists() and not stale.exists()
+    assert all(path.exists() for path in (current, current_marker, other_rank, refused, lock, fresh, unrelated))
+
+
+def test_disabled_file_makes_every_start_load_normally(root, key_dir):
+    touch(root / "DISABLED")
+    assert not Plan(key_dir, STEM, 0, KEY).usable()
+
+
+def test_a_refused_marker_on_any_rank_makes_the_key_load_normally(root, key_dir):
+    touch(key_dir / f"{STEM}-rank2-{KEY}.refused")
+    assert not Plan(key_dir, STEM, 0, KEY).usable()
+    assert Plan(key_dir, STEM, 0, OTHER_KEY).usable()
+
+
+def test_an_unmounted_root_loads_normally(tmp_path, monkeypatch):
+    monkeypatch.setattr(rank_checkpoint, "ROOT", tmp_path / "absent")
+    assert not Plan(tmp_path / "absent" / "toy-0badf00d", STEM, 0, KEY).usable()
+
+
+def test_canonical_drops_runtime_fields_and_orders_sets():
+    first = rank_checkpoint.canonical({"rank": 3, "master_port": 4242, "max_model_len": 1, "tp": 4,
+                                       "names": {"b", "a", "c"}})
+    second = rank_checkpoint.canonical({"rank": 0, "master_port": 9, "max_model_len": 2, "tp": 4,
+                                        "names": {"c", "a", "b"}})
+    assert first == second == {"names": ['"a"', '"b"', '"c"'], "tp": 4}
+
+
+class Toy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(4, 4)
+        self.register_buffer("scale", torch.ones(4), persistent=False)
+        self.table = {"rows": torch.arange(6)}
+        self.pad_id = 0
+
+
+def test_fingerprint_is_equal_for_equal_state_and_names_the_module_that_differs():
+    torch.manual_seed(0)
+    first = Toy()
+    second = Toy()
+    second.load_state_dict(first.state_dict())
+    assert rank_checkpoint._fingerprint(first) == rank_checkpoint._fingerprint(second)
+    second.pad_id = 7
+    second.table["rows"][2] = 9
+    differing = {name for name, digest in rank_checkpoint._fingerprint(second).items()
+                 if rank_checkpoint._fingerprint(first)[name] != digest}
+    assert differing == {"<model>"}
+
+
+def test_fingerprint_sees_tied_weights_untied():
+    tied = Toy()
+    tied.linear2 = nn.Linear(4, 4)
+    tied.linear2.weight = tied.linear.weight
+    untied = Toy()
+    untied.linear2 = nn.Linear(4, 4)
+    untied.load_state_dict(tied.state_dict())
+    assert rank_checkpoint._fingerprint(tied)["linear2"] != rank_checkpoint._fingerprint(untied)["linear2"]

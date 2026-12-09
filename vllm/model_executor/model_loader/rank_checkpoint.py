@@ -1,42 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-rank cache of a model's parameters as `load_weights` leaves them.
+"""Per-rank checkpoint of a model's parameters as `load_weights` leaves them: how this build loads
+weights for every target model the default loader loads.
 
-Loading a checkpoint whose MoE experts are stored one tensor per expert and projection is bound by
-the loader's per-tensor Python work (tens of thousands of small TP-sliced copies), not by the disk.
-With `VLLM_RANK_CHECKPOINT_DIR` set and the model's class named in `VLLM_RANK_CHECKPOINT_MODELS`, each rank
-saves its parameters and persistent buffers after `load_weights` (before
-`process_weights_after_loading`, which still runs on every start) to one safetensors file, and
-later starts read that file instead.
+The first start of a model on a configuration loads normally and saves each rank's parameters,
+persistent buffers and declared extras to `/models/_cache/<model-dir>-<hash>/`; later starts read
+that file instead (`process_weights_after_loading` still runs on every start). A file is used only
+while all of this still matches; anything else loads normally and rebuilds it:
+- its name: the model class, TP and PP size, rank and a key over `FORMAT_VERSION`, the model
+  directory (config, index, every shard's size, inode, ctime and header), the model, load,
+  parallel and cache configuration minus the fields in `RUNTIME_FIELDS`, the loader, and the
+  versions of the packages in `PACKAGES`;
+- its metadata: the parameter schema, the content hash of every source file that ran during model
+  init and `load_weights`, and the value of every environment variable read during them (with the
+  file tree of any value that names a path under /models).
+Every rank must have a valid file for any rank to use its own, so ranks never diverge.
 
-A file is used only if all of this matches; anything else rebuilds it:
-- its name: `FORMAT_VERSION` (raise it whenever the writer's layout changes), the model class, TP
-  size, rank and a key over the model directory (config, index, each
-  shard's size, inode, ctime and header), the dtype, the quantization config and the torch version;
-- its metadata: the parameter schema (names, shapes, dtypes) the model has at init, and the content
-  hash of every source file under vllm/ that ran during the `load_weights` that built it.
-State that `load_weights` sets outside parameters and persistent buffers is the model's to declare:
-`rank_checkpoint_extras()` returns it as tensors, saved beside the parameters, and
-`restore_rank_checkpoint_extras(extras)` applies it on a hit. A fingerprint of the processed model
-(`VLLM_WEIGHT_FINGERPRINT`) compared between a building and a loading start shows nothing was missed.
-Every rank must have a valid file for any rank to use its own, so the ranks never diverge. Files
-are written to a unique temporary name, synced and renamed, and older keys of the same rank are
-removed after a successful save. Reads go through one pinned staging buffer per rank and drop each
-chunk from the page cache once copied, because four ranks' files do not fit in host memory beside the
-pinned Engram tables.
+Proof: a building start stores a fingerprint of every module's state after `load_weights`
+(parameters, all buffers, tensor and plain attributes, nested containers, which tensors alias
+which). The first start that reads the file recomputes it; a match writes `<file>.verified`, and a
+mismatch writes `<name>.refused` naming the modules that differ, deletes the rank files and fails
+the start, after which this model and key always load normally. To retry after a fix, delete the
+`.refused` file. State `load_weights` sets outside parameters and buffers is the model's to declare:
+`rank_checkpoint_extras()` returns it as tensors and `restore_rank_checkpoint_extras(extras)`
+applies it on a read.
+
+Drafters and other secondary models, and every loader but `DefaultModelLoader`, load normally.
+`/models/_cache/DISABLED` is the incident brake: while it exists every start loads normally and
+says so loudly. Deletes are confined by `safe_unlink`: regular files directly inside a key
+directory of `/models/_cache`, named like a cache file, a verified marker or a temporary file.
 """
 
+import contextlib
+import fcntl
 import hashlib
+import importlib.metadata
 import json
 import os
+import re
+import shutil
+import stat
 import struct
 import sys
+import sysconfig
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, fields, is_dataclass
+from enum import Enum
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -45,67 +60,301 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
+ROOT = Path("/models/_cache")
+DISABLED = "DISABLED"
+LOCK = ".lock"
 EXTRA_PREFIX = "__extra__."
-ENV_DIR = "VLLM_RANK_CHECKPOINT_DIR"
-ENV_MODELS = "VLLM_RANK_CHECKPOINT_MODELS"
 ENV_FINGERPRINT = "VLLM_WEIGHT_FINGERPRINT"
 STALE_TEMP_SECONDS = 4 * 3600
-FINGERPRINT_CHUNK = 1 << 23
+LOCK_DEADLINE_SECONDS = 15 * 60
+DISK_HEADROOM = 1.10
+CHECKSUM_CHUNK = 1 << 24
 STAGING_BYTES = 256 << 20
-VLLM_ROOT = str(Path(__file__).resolve().parents[2])
+SYNC_BYTES = 1 << 30
+WALK_DEPTH = 4
+CONFIG_DEPTH = 8
+OPAQUE_MODULES = ("triton", "torch")
+PATH_TREE_LIMIT = 10_000
+PACKAGES = ("torch", "transformers", "safetensors", "triton", "compressed-tensors", "numpy")
+RUNTIME_FIELDS = re.compile(
+    r"port|_ip$|^ip$|host|master_addr|placement_group|ray|executor|worker_cls|api_process|"
+    r"served_model_name|max_model_len|max_logprobs|logprobs_mode|generation_config|tokenizer|"
+    r"enforce_eager|max_seq_len_to_capture|disable_log|_log_|(^|_)rank$|data_parallel_index"
+)
+RUNTIME_ENV = re.compile(r"PORT|_IP$|ADDR|MASTER|HOSTNAME|^PWD$|^OLDPWD$|^SHLVL$|^_$|FINGERPRINT")
+SOURCE_ROOTS = tuple(
+    {str(Path(__file__).resolve().parents[2])}
+    | {sysconfig.get_paths()[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")}
+)
+
+_BASE = r"[A-Za-z_][A-Za-z0-9_]*-tp\d+-pp\d+-rank\d+-[0-9a-f]{20}"
+CACHE_NAME = re.compile(rf"^{_BASE}\.safetensors$")
+VERIFIED_NAME = re.compile(rf"^{_BASE}\.safetensors\.verified$")
+REFUSED_NAME = re.compile(rf"^{_BASE}\.refused$")
+TEMP_NAME = re.compile(rf"^\.tmp-{_BASE}\.(safetensors(\.verified)?|refused)-\d+-[0-9a-f]{{8}}$")
+KEY_DIR_NAME = re.compile(r"^[A-Za-z0-9._-]{1,80}-[0-9a-f]{8}$")
+
 SAFETENSORS_DTYPES = {
     torch.float64: "F64", torch.float32: "F32", torch.float16: "F16", torch.bfloat16: "BF16",
     torch.int64: "I64", torch.int32: "I32", torch.int16: "I16", torch.int8: "I8",
     torch.uint8: "U8", torch.bool: "BOOL",
 }
 TORCH_DTYPES = {name: dtype for dtype, name in SAFETENSORS_DTYPES.items()}
+_MODULE_INTERNALS = frozenset(vars(nn.Module()))
 
 
-def applies(model: nn.Module) -> bool:
-    names = {name.strip() for name in os.environ.get(ENV_MODELS, "").split(",") if name.strip()}
-    return bool(os.environ.get(ENV_DIR)) and type(model).__name__ in names
+class UnsafeDelete(Exception):
+    """A delete `safe_unlink` refused because the path is not a cache file it owns."""
 
 
-def load_or_build(model: nn.Module, model_config, load_weights: Callable[[], None]) -> None:
-    directory = Path(os.environ[ENV_DIR])
-    directory.mkdir(parents=True, exist_ok=True)
-    rank, world = _rank_and_world()
-    prefix = f"{type(model).__name__}-tp{world}-rank{rank}-"
-    path = directory / f"{prefix}{_static_key(model, model_config)}.safetensors"
-    state = _unique_state(model)
-    schema = _schema_hash(state)
-    valid = _valid(path, schema)
-    if _all_ranks(valid):
+def safe_unlink(path: Path, root: Path | None = None) -> None:
+    """Deletes one regular file directly inside a key directory of the cache root whose name is a
+    cache file, a verified marker or a temporary file; raises `UnsafeDelete` for anything else."""
+    root_real = os.path.realpath(root or ROOT)
+    parent_real = os.path.realpath(path.parent)
+    if os.path.dirname(parent_real) != root_real:
+        raise UnsafeDelete(f"{path}: its directory {parent_real} is not directly inside {root_real}")
+    if not KEY_DIR_NAME.match(os.path.basename(parent_real)):
+        raise UnsafeDelete(f"{path}: {parent_real} is not named like a key directory")
+    name = path.name
+    if not (CACHE_NAME.match(name) or VERIFIED_NAME.match(name) or TEMP_NAME.match(name)):
+        raise UnsafeDelete(f"{path}: {name} is not a cache file, verified marker or temporary file")
+    directory = os.open(parent_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            mode = os.lstat(name, dir_fd=directory).st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(mode):
+            raise UnsafeDelete(f"{path}: not a regular file")
+        os.unlink(name, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+@dataclass
+class Recording:
+    files: set[str] = field(default_factory=set)
+    env: set[str] = field(default_factory=set)
+
+
+@contextlib.contextmanager
+def recording(active: bool) -> Iterator[Recording]:
+    """Records the source files that run and the environment variables read, in every thread."""
+    record = Recording()
+    if not active:
+        yield record
+        return
+
+    def profile(frame, event, arg):
+        if event == "call":
+            record.files.add(frame.f_code.co_filename)
+
+    original = os._Environ.__getitem__
+
+    def getitem(self, key):
+        if self is os.environ:
+            record.env.add(key)
+        return original(self, key)
+
+    os._Environ.__getitem__ = getitem
+    threading.setprofile_all_threads(profile)
+    try:
+        yield record
+    finally:
+        threading.setprofile_all_threads(None)
+        os._Environ.__getitem__ = original
+
+
+def plan(loader, vllm_config, model_config) -> "Plan | None":
+    """The checkpoint this start reads or builds, or None when the model loads normally."""
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+    from vllm.model_executor.model_loader.utils import get_model_architecture
+
+    if type(loader) is not DefaultModelLoader:
+        return None
+    if model_config is not vllm_config.model_config:
+        logger.info("Rank checkpoint: %s loads normally as a secondary model", model_config.model)
+        return None
+    model_class = get_model_architecture(model_config)[0].__name__
+    parallel = vllm_config.parallel_config
+    rank, _ = _rank_and_world()
+    key = _static_key(model_class, vllm_config, model_config, loader)
+    model_dir = Path(model_config.model).resolve()
+    tag = re.sub(r"[^A-Za-z0-9._-]", "_", model_dir.name)[:80]
+    key_dir = ROOT / f"{tag}-{hashlib.sha256(str(model_dir).encode()).hexdigest()[:8]}"
+    stem = f"{model_class}-tp{parallel.tensor_parallel_size}-pp{parallel.pipeline_parallel_size}"
+    checkpoint = Plan(key_dir, stem, rank, key)
+    usable = checkpoint.usable()
+    agreed = _all_ranks(usable, key)
+    if usable and not agreed:
+        logger.warning("Rank checkpoint: another rank cannot use the cache; loading normally")
+    if not agreed:
+        return None
+    checkpoint.expect_hit = _all_ranks(checkpoint.metadata_valid(), key)
+    return checkpoint
+
+
+@dataclass
+class Plan:
+    key_dir: Path
+    stem: str
+    rank: int
+    key: str
+    expect_hit: bool = False
+
+    @property
+    def prefix(self) -> str:
+        return f"{self.stem}-rank{self.rank}-"
+
+    @property
+    def path(self) -> Path:
+        return self.key_dir / f"{self.prefix}{self.key}.safetensors"
+
+    @property
+    def verified(self) -> Path:
+        return self.path.with_name(self.path.name + ".verified")
+
+    def refused(self, rank: int) -> Path:
+        return self.key_dir / f"{self.stem}-rank{rank}-{self.key}.refused"
+
+    def usable(self) -> bool:
+        if not ROOT.is_dir():
+            logger.warning("Rank checkpoint: %s is not mounted; this start pays the full load", ROOT)
+            return False
+        if (ROOT / DISABLED).exists():
+            logger.warning(
+                "RANK CHECKPOINT DISABLED by %s: an incident brake. Every start pays the full load "
+                "until it is removed.", ROOT / DISABLED)
+            return False
+        if self.key_dir.is_dir():
+            refused = [entry.name for entry in os.scandir(self.key_dir) if REFUSED_NAME.match(entry.name)
+                       and entry.name.startswith(self.stem + "-rank") and entry.name.endswith(f"-{self.key}.refused")]
+            if refused:
+                logger.warning("Rank checkpoint REFUSED for this model and key (%s); loading normally. "
+                               "Delete the .refused file to retry after a fix.", self.key_dir / refused[0])
+                return False
+        try:
+            self.key_dir.mkdir(exist_ok=True)
+        except OSError as error:
+            logger.warning("Rank checkpoint: cannot create %s (%s); loading normally", self.key_dir, error)
+            return False
+        return True
+
+    def metadata_valid(self) -> bool:
+        metadata = _metadata(self.path)
+        if metadata is None:
+            return False
+        for source, digest in json.loads(metadata["files"]).items():
+            if not os.path.isfile(source) or _file_digest(source) != digest:
+                logger.info("Rank checkpoint %s predates a change to %s", self.path, source)
+                return False
+        for name, digest in json.loads(metadata["env"]).items():
+            if _env_digest(name) != digest:
+                logger.info("Rank checkpoint %s was built with another value of %s", self.path, name)
+                return False
+        return True
+
+    def load(self, model: nn.Module, init: Recording, load_weights: Callable[[], None]) -> None:
+        state = _unique_state(model)
+        schema = _schema_hash(state)
+        if self.expect_hit:
+            metadata = _metadata(self.path) or {}
+            if _all_ranks(metadata.get("schema") == schema):
+                self._restore(model, state, json.loads(metadata["fingerprint"]))
+                return
+            logger.warning("Rank checkpoint %s has another parameter schema; loading normally and "
+                           "rebuilding it on the next start", self.path)
+            load_weights()
+            self._delete_own()
+            return
+        logger.info("Rank checkpoint %s is missing or stale on some rank; loading normally and building it",
+                    self.path)
+        with recording(True) as during:
+            load_weights()
+        try:
+            self._build(model, state, schema, Recording(init.files | during.files, init.env | during.env))
+        except OSError as error:
+            logger.warning("Rank checkpoint %s not saved: %s", self.path, error)
+
+    def _restore(self, model: nn.Module, state: dict[str, torch.Tensor], expected: dict[str, str]) -> None:
         start = time.perf_counter()
-        extras = _load(path, state)
+        with _locked(self.key_dir, fcntl.LOCK_SH) as held:
+            if not held:
+                raise RuntimeError(f"rank checkpoint lock on {self.key_dir} not acquired in time")
+            extras = _read(self.path, state)
         if extras:
             model.restore_rank_checkpoint_extras(extras)
-        logger.info("Loaded weights from the per-rank cache %s in %.1f s; peak host RSS %.1f GiB",
-                    path, time.perf_counter() - start, _peak_rss_gib())
-        return
-    logger.info("Per-rank weight cache %s is missing or stale on some rank; loading normally and rebuilding it",
-                path)
-    files = _traced(load_weights)
-    start = time.perf_counter()
-    extras = model.rank_checkpoint_extras() if hasattr(model, "rank_checkpoint_extras") else {}
-    entries = {**state, **{EXTRA_PREFIX + name: tensor for name, tensor in extras.items()}}
-    _save(path, entries, {"schema": schema, "files": json.dumps(_file_hashes(files), sort_keys=True)})
-    _evict(directory, prefix, path)
-    logger.info("Saved the per-rank weight cache %s in %.1f s", path, time.perf_counter() - start)
+        logger.info("Loaded weights from the rank checkpoint %s in %.1f s; peak host RSS %.1f GiB",
+                    self.path, time.perf_counter() - start, _peak_rss_gib())
+        identity = _file_identity(self.path)
+        already = _marker(self.verified).get("file") == identity
+        differing: list[str] = []
+        if not already:
+            actual = _fingerprint(model)
+            differing = sorted(name for name in expected.keys() | actual.keys()
+                               if expected.get(name) != actual.get(name))
+            if differing:
+                _write_json(self.refused(self.rank), {
+                    "model_class": type(model).__name__, "rank": self.rank, "key": self.key,
+                    "modules_differing": len(differing), "first_differing": differing[:50],
+                    "refused_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        if _all_ranks(not differing):
+            if not already:
+                _write_json(self.verified, {"file": identity, "modules": len(expected)})
+                logger.info("Rank checkpoint %s VERIFIED: the fingerprint of %d modules matches the build",
+                            self.path, len(expected))
+            return
+        self._delete_own()
+        logger.error("RANK CHECKPOINT REFUSED for %s: the state read back differs from the build in %d "
+                     "modules (first: %s). The rank files are deleted and this model and key load normally "
+                     "from now on; failing this start.", type(model).__name__, len(differing), differing[:5])
+        raise RuntimeError("rank checkpoint refused; restart to load normally")
+
+    def _build(self, model: nn.Module, state: dict[str, torch.Tensor], schema: str, record: Recording) -> None:
+        start = time.perf_counter()
+        extras = model.rank_checkpoint_extras() if hasattr(model, "rank_checkpoint_extras") else {}
+        entries = {**state, **{EXTRA_PREFIX + name: tensor for name, tensor in extras.items()}}
+        size = sum(tensor.numel() * tensor.element_size() for tensor in entries.values())
+        with _locked(self.key_dir, fcntl.LOCK_EX) as held:
+            if held:
+                self._delete_own()
+                _evict(self.key_dir, self.prefix, self.key)
+        _, world = _rank_and_world()
+        free = shutil.disk_usage(self.key_dir).free
+        fits = free >= size * world * DISK_HEADROOM
+        if not _all_ranks(fits):
+            logger.warning("Rank checkpoint not saved: %d ranks need %.1f GiB with 10%% headroom and %s has "
+                           "%.1f GiB free", world, size * world * DISK_HEADROOM / 2**30, self.key_dir, free / 2**30)
+            return
+        metadata = {
+            "schema": schema,
+            "files": json.dumps(_source_digests(record.files), sort_keys=True),
+            "env": json.dumps({name: _env_digest(name) for name in sorted(record.env)
+                               if not RUNTIME_ENV.search(name)}, sort_keys=True),
+            "fingerprint": json.dumps(_fingerprint(model), sort_keys=True),
+        }
+        _write(self.path, entries, metadata)
+        logger.info("Saved the rank checkpoint %s (%.1f GiB) in %.1f s", self.path, size / 2**30,
+                    time.perf_counter() - start)
+
+    def _delete_own(self) -> None:
+        for path in (self.path, self.verified):
+            safe_unlink(path)
 
 
 def log_fingerprint(model: nn.Module) -> None:
-    """Logs one checksum over every parameter, buffer and tensor attribute of the processed model, so
-    two starts can be compared bit for bit."""
+    """With VLLM_WEIGHT_FINGERPRINT set, logs one checksum over every parameter, buffer and tensor
+    attribute of the processed model, so two starts can be compared bit for bit."""
     if not os.environ.get(ENV_FINGERPRINT):
         return
     total, count = 0, 0
     seen: set[int] = set()
-    for module_name, module in sorted(model.named_modules(), key=lambda item: item[0]):
+    for _, module in sorted(model.named_modules(), key=lambda item: item[0]):
         tensors = list(module._parameters.items()) + list(module._buffers.items())
         tensors += [(name, value) for name, value in vars(module).items() if isinstance(value, torch.Tensor)]
-        for name, tensor in sorted(tensors, key=lambda item: item[0]):
+        for _, tensor in sorted(tensors, key=lambda item: item[0]):
             if tensor is None or tensor.data_ptr() in seen or tensor.numel() == 0:
                 continue
             seen.add(tensor.data_ptr())
@@ -122,38 +371,134 @@ def _rank_and_world() -> tuple[int, int]:
     return 0, 1
 
 
-def _all_ranks(valid: bool) -> bool:
+def _all_ranks(flag: bool, key: str | None = None) -> bool:
+    """True when every rank's flag is true and, given a key, every rank computed the same key."""
     if not (dist.is_initialized() and dist.get_world_size() > 1):
-        return valid
+        return flag
     from vllm.distributed.parallel_state import get_world_group
 
-    flag = torch.tensor([1 if valid else 0], dtype=torch.int32)
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_world_group().cpu_group)
-    return bool(flag.item())
+    group = get_world_group().cpu_group
+    digest = int(hashlib.sha256((key or "").encode()).hexdigest()[:15], 16)
+    low = torch.tensor([1 if flag else 0, digest], dtype=torch.int64)
+    high = torch.tensor([digest], dtype=torch.int64)
+    dist.all_reduce(low, op=dist.ReduceOp.MIN, group=group)
+    dist.all_reduce(high, op=dist.ReduceOp.MAX, group=group)
+    if int(low[1]) != int(high[0]):
+        logger.warning("Rank checkpoint: ranks computed different keys; loading normally")
+        return False
+    return bool(low[0])
 
 
-def _static_key(model: nn.Module, model_config) -> str:
+def _static_key(model_class: str, vllm_config, model_config, loader) -> str:
     model_dir = Path(model_config.model)
     shards = []
     for shard in sorted(model_dir.glob("*.safetensors")):
-        stat = shard.stat()
+        info = shard.stat()
         with open(shard, "rb") as f:
             header_length = struct.unpack("<Q", f.read(8))[0]
             header = hashlib.sha256(f.read(header_length)).hexdigest()
-        shards.append([shard.name, stat.st_size, stat.st_ino, stat.st_ctime_ns, header])
-    small_files = {name: hashlib.sha256((model_dir / name).read_bytes()).hexdigest()
+        shards.append([shard.name, info.st_size, info.st_ino, info.st_ctime_ns, header])
+    small_files = {name: _file_digest(model_dir / name)
                    for name in ("config.json", "model.safetensors.index.json") if (model_dir / name).exists()}
-    quantization = getattr(model_config.hf_config, "quantization_config", None)
     key = {
-        "format": FORMAT_VERSION, "model": str(model_dir.resolve()), "class": type(model).__name__, "shards": shards,
-        "files": small_files, "dtype": str(model_config.dtype), "torch": torch.__version__,
-        "quantization": json.dumps(quantization, sort_keys=True, default=str),
+        "format": FORMAT_VERSION, "model": str(model_dir.resolve()), "class": model_class, "shards": shards,
+        "files": small_files, "loader": type(loader).__name__,
+        "load_format": str(vllm_config.load_config.load_format),
+        "model_config": canonical(model_config), "load_config": canonical(vllm_config.load_config),
+        "parallel_config": canonical(vllm_config.parallel_config),
+        "cache_dtype": str(vllm_config.cache_config.cache_dtype),
+        "device": str(vllm_config.device_config.device_type), "packages": _package_versions(),
     }
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:20]
 
 
+def canonical(value, depth: int = 0):
+    """A JSON value of a configuration that is equal across processes for equal configurations:
+    dataclass and object fields by name minus `RUNTIME_FIELDS`, unordered containers sorted, and
+    objects past `CONFIG_DEPTH` or without fields by type name."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Enum):
+        return f"{type(value).__name__}.{value.name}"
+    if isinstance(value, (torch.dtype, torch.device, Path)):
+        return str(value)
+    if depth >= CONFIG_DEPTH:
+        return type(value).__name__
+    if isinstance(value, dict):
+        return {str(key): canonical(item, depth + 1) for key, item in sorted(value.items(), key=lambda kv: str(kv[0]))
+                if not RUNTIME_FIELDS.search(str(key))}
+    if isinstance(value, (list, tuple)):
+        return [canonical(item, depth + 1) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(json.dumps(canonical(item, depth + 1), sort_keys=True) for item in value)
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return canonical(value.to_dict(), depth + 1)
+    if is_dataclass(value):
+        return canonical({item.name: getattr(value, item.name, None) for item in fields(value)}, depth)
+    if callable(value):
+        return getattr(value, "__qualname__", type(value).__name__)
+    if hasattr(value, "__dict__"):
+        return canonical({name: item for name, item in vars(value).items() if not name.startswith("_")}, depth)
+    return type(value).__name__
+
+
+def _package_versions() -> dict[str, str | None]:
+    versions: dict[str, str | None] = {"python": sys.version.split()[0]}
+    for package in PACKAGES:
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
+def _file_digest(path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _source_digests(files: set[str]) -> dict[str, str]:
+    return {path: _file_digest(path) for path in sorted(files)
+            if path.startswith(SOURCE_ROOTS) and os.path.isfile(path)}
+
+
+def _env_digest(name: str) -> str | None:
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    digest = hashlib.sha256(value.encode())
+    candidate = Path(value)
+    if candidate.is_absolute() and candidate.exists() and ROOT.parent in candidate.resolve().parents \
+            and ROOT not in (candidate.resolve(), *candidate.resolve().parents):
+        digest.update(_path_tree(candidate).encode())
+    return digest.hexdigest()[:16]
+
+
+def _path_tree(path: Path) -> str:
+    entries = []
+    walked = [path] if path.is_file() else sorted(path.rglob("*"))[:PATH_TREE_LIMIT]
+    for entry in walked:
+        info = entry.stat()
+        entries.append([str(entry), info.st_size, info.st_ino, info.st_ctime_ns])
+    return json.dumps(entries)
+
+
+def _metadata(path: Path) -> dict[str, str] | None:
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            header_length = struct.unpack("<Q", f.read(8))[0]
+            metadata = json.loads(f.read(header_length)).get("__metadata__", {})
+        if metadata.get("format") != str(FORMAT_VERSION):
+            return None
+        return metadata
+    except (OSError, ValueError, struct.error) as error:
+        logger.warning("Rank checkpoint %s is unreadable: %s", path, error)
+        return None
+
+
 def _unique_state(model: nn.Module) -> dict[str, torch.Tensor]:
-    """state_dict with each storage once, so tensors that share memory are saved and loaded once."""
+    """state_dict with each storage once, so tensors that share memory are saved and read once."""
     state, seen = {}, set()
     for name, tensor in model.state_dict().items():
         identity = (tensor.data_ptr(), tensor.dtype, tuple(tensor.shape), tensor.stride())
@@ -169,50 +514,151 @@ def _schema_hash(state: dict[str, torch.Tensor]) -> str:
     return hashlib.sha256(json.dumps(schema).encode()).hexdigest()
 
 
-def _file_hashes(files: set[str]) -> dict[str, str]:
-    return {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in sorted(files)
-            if path.startswith(VLLM_ROOT) and os.path.isfile(path)}
+def _fingerprint(model: nn.Module) -> dict[str, str]:
+    """A digest per module of its whole state: parameters, all buffers, plain and tensor attributes
+    and the containers and objects holding them, and which tensor each aliases."""
+    aliases: dict[tuple, str] = {}
+    result = {}
+    for module_name, module in model.named_modules():
+        digest = hashlib.sha256()
+        members = [("param." + name, value) for name, value in module._parameters.items()]
+        members += [("buffer." + name, value) for name, value in module._buffers.items()]
+        members += [(name, value) for name, value in vars(module).items() if name not in _MODULE_INTERNALS]
+        for name, value in sorted(members, key=lambda item: item[0]):
+            digest.update(name.encode())
+            digest.update(_digest(value, f"{module_name}.{name}", aliases, 0, set()).encode())
+        result[module_name or "<model>"] = digest.hexdigest()[:16]
+    torch.cuda.empty_cache()
+    return result
 
 
-def _valid(path: Path, schema: str) -> bool:
-    if not path.exists():
-        return False
+def _digest(value, path: str, aliases: dict[tuple, str], depth: int, visiting: set[int]) -> str:
+    if isinstance(value, torch.Tensor):
+        if value.numel() == 0:
+            return f"tensor{tuple(value.shape)}{value.dtype}"
+        identity = (value.data_ptr(), value.dtype, tuple(value.shape), value.stride())
+        if identity in aliases:
+            return "alias:" + aliases[identity]
+        aliases[identity] = path
+        return f"tensor{tuple(value.shape)}{value.stride()}{value.dtype}:{_checksum(value)}"
+    if isinstance(value, np.ndarray):
+        return f"ndarray{value.shape}{value.dtype}:{hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest()}"
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return repr(value)
+    if isinstance(value, (torch.dtype, torch.device, Enum)):
+        return str(value)
+    if isinstance(value, nn.Module):
+        return "module:" + type(value).__name__
+    if type(value).__module__.startswith(OPAQUE_MODULES):
+        return type(value).__qualname__
+    if depth >= WALK_DEPTH or id(value) in visiting:
+        return type(value).__name__
+    visiting = visiting | {id(value)}
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_digest(item, f"{path}[{index}]", aliases, depth + 1, visiting)
+                              for index, item in enumerate(value)) + "]"
+    if isinstance(value, dict):
+        items = sorted(value.items(), key=lambda kv: repr(kv[0]))
+        return "{" + ",".join(f"{key!r}:" + _digest(item, f"{path}[{key!r}]", aliases, depth + 1, visiting)
+                              for key, item in items) + "}"
+    if isinstance(value, (set, frozenset)):
+        return "{" + ",".join(sorted(_digest(item, path, aliases, depth + 1, visiting) for item in value)) + "}"
+    if callable(value) and not hasattr(value, "__dict__"):
+        return getattr(value, "__qualname__", type(value).__name__)
+    members = sorted(getattr(value, "__dict__", {}).items(), key=lambda item: item[0])
+    if members or hasattr(value, "__dict__"):
+        return type(value).__name__ + "(" + ",".join(
+            f"{name}=" + _digest(item, f"{path}.{name}", aliases, depth + 1, visiting) for name, item in members) + ")"
+    return type(value).__name__
+
+
+def _checksum(tensor: torch.Tensor) -> int:
+    """A position-dependent checksum of the tensor's bytes, computed on the GPU in chunks."""
+    data = tensor.detach()
+    data = (data if data.is_contiguous() else data.contiguous()).reshape(-1).view(torch.uint8)
+    device = data.device if data.device.type != "cpu" or not torch.cuda.is_available() \
+        else torch.device("cuda", torch.cuda.current_device())
+    weights = torch.arange(min(CHECKSUM_CHUNK, data.numel()), device=device, dtype=torch.int64) % 251 + 1
+    total = torch.zeros((), dtype=torch.int64, device=device)
+    for index, start in enumerate(range(0, data.numel(), CHECKSUM_CHUNK)):
+        chunk = data[start:start + CHECKSUM_CHUNK].to(device).to(torch.int64)
+        total += (chunk * weights[:chunk.numel()]).sum() * (index % 65521 + 1)
+    return int(total.item()) % (1 << 61)
+
+
+def _file_identity(path: Path) -> list[int]:
+    info = path.stat()
+    return [info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _marker(path: Path) -> dict:
     try:
-        with open(path, "rb") as f:
-            header_length = struct.unpack("<Q", f.read(8))[0]
-            metadata = json.loads(f.read(header_length)).get("__metadata__", {})
-        if metadata.get("schema") != schema:
-            logger.info("Per-rank weight cache %s has another parameter schema", path)
-            return False
-        for source, digest in json.loads(metadata["files"]).items():
-            if not os.path.isfile(source) or hashlib.sha256(Path(source).read_bytes()).hexdigest() != digest:
-                logger.info("Per-rank weight cache %s predates a change to %s", path, source)
-                return False
-        return True
-    except (OSError, ValueError, KeyError, struct.error) as error:
-        logger.warning("Per-rank weight cache %s is unreadable: %s", path, error)
-        return False
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
 
 
-def _traced(load_weights: Callable[[], None]) -> set[str]:
-    files: set[str] = set()
+def _write_json(path: Path, value: dict) -> None:
+    temporary = path.with_name(f".tmp-{path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    with open(temporary, "w") as f:
+        json.dump(value, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(temporary, path)
+    _sync_directory(path.parent)
 
-    def profile(frame, event, arg):
-        if event == "call":
-            files.add(frame.f_code.co_filename)
 
-    sys.setprofile(profile)
-    threading.setprofile(profile)
+def _sync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        load_weights()
+        os.fsync(descriptor)
     finally:
-        sys.setprofile(None)
-        threading.setprofile(None)
-    return files
+        os.close(descriptor)
 
 
-def _save(path: Path, state: dict[str, torch.Tensor], metadata: dict[str, str]) -> None:
-    header: dict[str, object] = {"__metadata__": metadata}
+@contextlib.contextmanager
+def _locked(directory: Path, mode: int) -> Iterator[bool]:
+    """Holds the key directory's lock (shared to read, exclusive to evict), or yields False after
+    `LOCK_DEADLINE_SECONDS`."""
+    descriptor = os.open(directory / LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        deadline = time.monotonic() + LOCK_DEADLINE_SECONDS
+        while True:
+            try:
+                fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    logger.warning("Rank checkpoint lock on %s not acquired in %d s", directory,
+                                   LOCK_DEADLINE_SECONDS)
+                    yield False
+                    return
+                time.sleep(1)
+        try:
+            yield True
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def _evict(directory: Path, prefix: str, key: str) -> None:
+    """Deletes this rank's files of other keys and temporary files older than `STALE_TEMP_SECONDS`."""
+    now = time.time()
+    for entry in os.scandir(directory):
+        name = entry.name
+        stale_key = (CACHE_NAME.match(name) or VERIFIED_NAME.match(name)) and name.startswith(prefix) \
+            and not name.startswith(f"{prefix}{key}.")
+        stale_temp = TEMP_NAME.match(name) and now - entry.stat(follow_symlinks=False).st_mtime > STALE_TEMP_SECONDS
+        if stale_key or stale_temp:
+            safe_unlink(directory / name)
+            logger.info("Rank checkpoint evicted %s", directory / name)
+
+
+def _write(path: Path, state: dict[str, torch.Tensor], metadata: dict[str, str]) -> None:
+    """Writes the file through an unnamed temporary file, so a crash leaves nothing behind, and syncs
+    and drops each gigabyte from the page cache as it goes, so the host does not fill with dirty pages."""
+    header: dict[str, object] = {"__metadata__": {"format": str(FORMAT_VERSION), **metadata}}
     offset = 0
     for name, tensor in state.items():
         size = tensor.numel() * tensor.element_size()
@@ -221,55 +667,72 @@ def _save(path: Path, state: dict[str, torch.Tensor], metadata: dict[str, str]) 
         offset += size
     encoded = json.dumps(header).encode()
     encoded += b" " * (-len(encoded) % 8)
-    temporary = path.with_name(f".tmp-{path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    with open(temporary, "wb") as f:
-        f.write(struct.pack("<Q", len(encoded)))
-        f.write(encoded)
+    descriptor = os.open(path.parent, os.O_TMPFILE | os.O_WRONLY, 0o644)
+    try:
+        written = synced = 0
+
+        def emit(data) -> None:
+            nonlocal written, synced
+            view = memoryview(data)
+            while view:
+                count = os.write(descriptor, view)
+                view = view[count:]
+                written += count
+            if written - synced >= SYNC_BYTES:
+                os.fdatasync(descriptor)
+                os.posix_fadvise(descriptor, synced, written - synced, os.POSIX_FADV_DONTNEED)
+                synced = written
+
+        emit(struct.pack("<Q", len(encoded)) + encoded)
+        staging = torch.empty(STAGING_BYTES, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
+        buffer = staging.numpy()
         for tensor in state.values():
-            f.write(tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy().tobytes())
-        f.flush()
-        os.fsync(f.fileno())
-        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-    os.rename(temporary, path)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
+            source = tensor.detach()
+            source = (source if source.is_contiguous() else source.contiguous()).reshape(-1).view(torch.uint8)
+            for begin in range(0, source.numel(), STAGING_BYTES):
+                size = min(STAGING_BYTES, source.numel() - begin)
+                staging[:size].copy_(source[begin:begin + size])
+                emit(buffer[:size])
+        os.fsync(descriptor)
+        os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.link(f"/proc/self/fd/{descriptor}", path, follow_symlinks=True)
     finally:
-        os.close(directory)
+        os.close(descriptor)
+    _sync_directory(path.parent)
 
 
-def _load(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Copies every entry into its parameter and returns the model's extras as CPU tensors."""
-    fd = os.open(path, os.O_RDONLY)
+def _read(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Copies every entry into its parameter through one pinned staging buffer, dropping each chunk
+    from the page cache, and returns the model's extras as CPU tensors."""
+    descriptor = os.open(path, os.O_RDONLY)
     try:
-        header_length = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
-        header = json.loads(os.pread(fd, header_length, 8))
+        header_length = struct.unpack("<Q", os.pread(descriptor, 8, 0))[0]
+        header = json.loads(os.pread(descriptor, header_length, 8))
         base = 8 + header_length
         staging = torch.empty(STAGING_BYTES, dtype=torch.uint8, pin_memory=True)
         buffer = memoryview(staging.numpy())
         for name, tensor in state.items():
             begin, end = header[name]["data_offsets"]
             if not tensor.is_contiguous() or end - begin != tensor.numel() * tensor.element_size():
-                raise ValueError(f"per-rank weight cache entry {name} does not fit its parameter")
+                raise ValueError(f"rank checkpoint entry {name} does not fit its parameter")
             destination = tensor.reshape(-1).view(torch.uint8)
             for offset in range(0, end - begin, STAGING_BYTES):
                 size = min(STAGING_BYTES, end - begin - offset)
                 position = base + begin + offset
-                read = os.preadv(fd, [buffer[:size]], position)
-                if read != size:
+                if os.preadv(descriptor, [buffer[:size]], position) != size:
                     raise OSError(f"short read of {name} from {path}")
                 destination[offset:offset + size].copy_(staging[:size])
-                os.posix_fadvise(fd, position, size, os.POSIX_FADV_DONTNEED)
+                os.posix_fadvise(descriptor, position, size, os.POSIX_FADV_DONTNEED)
         extras = {}
         for name, entry in header.items():
             if name.startswith(EXTRA_PREFIX):
                 begin, end = entry["data_offsets"]
-                data = bytearray(os.pread(fd, end - begin, base + begin))
+                data = bytearray(os.pread(descriptor, end - begin, base + begin))
                 dtype = TORCH_DTYPES[entry["dtype"]]
                 extras[name[len(EXTRA_PREFIX):]] = torch.frombuffer(data, dtype=dtype).reshape(entry["shape"]).clone()
         return extras
     finally:
-        os.close(fd)
+        os.close(descriptor)
 
 
 def _peak_rss_gib() -> float:
@@ -277,22 +740,3 @@ def _peak_rss_gib() -> float:
         if line.startswith("VmHWM:"):
             return int(line.split()[1]) / 2**20
     return 0.0
-
-
-def _evict(directory: Path, prefix: str, keep: Path) -> None:
-    now = time.time()
-    for candidate in directory.iterdir():
-        if candidate.name.startswith(prefix) and candidate != keep:
-            candidate.unlink(missing_ok=True)
-        elif candidate.name.startswith(".tmp-") and now - candidate.stat().st_mtime > STALE_TEMP_SECONDS:
-            candidate.unlink(missing_ok=True)
-
-
-def _checksum(tensor: torch.Tensor) -> int:
-    data = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
-    total = 0
-    for start in range(0, data.numel(), FINGERPRINT_CHUNK):
-        chunk = data[start:start + FINGERPRINT_CHUNK].to(torch.int64)
-        weights = torch.arange(start, start + chunk.numel(), device=chunk.device, dtype=torch.int64) % 251 + 1
-        total = (total + int((chunk * weights).sum().item())) % (1 << 61)
-    return total
