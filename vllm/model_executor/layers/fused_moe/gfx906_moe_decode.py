@@ -6,7 +6,10 @@ long as this kernel, which gives every (token, expert) pair its own programs, st
 row once and applies scale and zero point per group. Each weight byte becomes an fp16 pair
 (1024 + nibble, via the exponent bits) that `v_dot2_f32_f16` multiplies with an activation pair, and
 the 1024 offset folds into the zero-point correction. The fp16 variant serves unquantized experts
-(the MTP layer's), which the generic `fused_moe_kernel` runs the same padded way.
+(the MTP layer's), which the generic `fused_moe_kernel` runs the same padded way. The down GEMV
+applies the SwiGLU to the gate-up output as it loads it, the way the separate kernel computes it
+(silu rounded to fp16, then an fp16 product; about 2 in 10^4 activations come out one ulp apart
+through `exp`), so a layer's experts take one launch fewer.
 """
 
 import torch
@@ -28,6 +31,29 @@ MAX_FP16_PAIRS = 160
 
 
 @triton.jit
+def _fp16_halves(pairs):
+    low = (pairs & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+    high = ((pairs >> 16) & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+    return low, high
+
+
+@triton.jit
+def _swiglu(gate, up, LIMIT: tl.constexpr, CLAMP: tl.constexpr):
+    if CLAMP:
+        gate = tl.minimum(gate, LIMIT)
+        up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
+    activation = (gate * tl.sigmoid(gate)).to(tl.float16) * up.to(tl.float16)
+    return activation.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+
+
+@triton.jit
+def _swiglu_pairs(gate_pairs, up_pairs, LIMIT: tl.constexpr, CLAMP: tl.constexpr):
+    gate_low, gate_high = _fp16_halves(gate_pairs)
+    up_low, up_high = _fp16_halves(up_pairs)
+    return _swiglu(gate_low, up_low, LIMIT, CLAMP) | (_swiglu(gate_high, up_high, LIMIT, CLAMP) << 16)
+
+
+@triton.jit
 def _moe_int4_gemv_kernel(
     x_ptr, w_ptr, s_ptr, z_ptr, ids_ptr, tw_ptr, y_ptr,
     N, K,
@@ -35,6 +61,7 @@ def _moe_int4_gemv_kernel(
     stride_ze, stride_zn, stride_zk, stride_ym,
     TOP_K: tl.constexpr, GROUP: tl.constexpr, HAS_ZP: tl.constexpr, MUL_WEIGHT: tl.constexpr,
     BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    SWIGLU: tl.constexpr = False, LIMIT: tl.constexpr = 0.0, CLAMP: tl.constexpr = False,
 ):
     pair = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -58,7 +85,11 @@ def _moe_int4_gemv_kernel(
         kb_mask = kb < K // 2
         b = tl.load(w_row + kb[None, :], mask=n_mask[:, None] & kb_mask[None, :], other=0).to(tl.int32)
         q = ((b & 0xF) | 0x6400) | ((((b >> 4) & 0xF) | 0x6400) << 16)
-        xp = tl.load(x_pairs + kb, mask=kb_mask, other=0)
+        if SWIGLU:
+            xp = _swiglu_pairs(tl.load(x_pairs + kb, mask=kb_mask, other=0),
+                               tl.load(x_pairs + K // 2 + kb, mask=kb_mask, other=0), LIMIT, CLAMP)
+        else:
+            xp = tl.load(x_pairs + kb, mask=kb_mask, other=0)
         d = _dot2(q, tl.broadcast_to(xp[None, :], (BLOCK_N, BLOCK_K // 2)),
                   tl.zeros((BLOCK_N, BLOCK_K // 2), dtype=tl.float32))
         dot = tl.sum(tl.reshape(d, (BLOCK_N, GROUPS, HALF)), axis=2)
@@ -97,9 +128,11 @@ def decode_experts_apply(num_pairs: int, group_size: int, k: int, n: int) -> boo
             and k % group_size == 0 and n % group_size == 0)
 
 
-def _launch(x, w, scale, zero, topk_ids, topk_weights, top_k, group_size, out):
+def _launch(x, w, scale, zero, topk_ids, topk_weights, top_k, group_size, out, swiglu=False,
+            clamp_limit=None):
+    """With `swiglu`, `x` holds each pair's [gate | up] and the GEMV multiplies silu(gate) * up."""
     pairs = topk_ids.numel()
-    n, k = w.size(1), x.size(1)
+    n, k = w.size(1), x.size(1) // 2 if swiglu else x.size(1)
     if k >= 1024:
         block_n, block_k = (16, 512) if pairs <= 16 else (16, 128)
     else:
@@ -112,7 +145,8 @@ def _launch(x, w, scale, zero, topk_ids, topk_weights, top_k, group_size, out):
         x.stride(0), w.stride(0), w.stride(1), scale.stride(0), scale.stride(1), scale.stride(2),
         z.stride(0), z.stride(1), z.stride(2), out.stride(0),
         TOP_K=top_k, GROUP=group_size, HAS_ZP=zero is not None,
-        MUL_WEIGHT=topk_weights is not None, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=1,
+        MUL_WEIGHT=topk_weights is not None, BLOCK_N=block_n, BLOCK_K=block_k,
+        SWIGLU=swiglu, LIMIT=float(clamp_limit or 0.0), CLAMP=clamp_limit is not None, num_warps=1,
     )
 
 
@@ -140,11 +174,10 @@ def decode_experts(
     cache1 = torch.empty(m * top_k, gate_up, dtype=hidden_states.dtype, device=hidden_states.device)
     _launch(hidden_states, w1, w1_scale, w1_zp, ids,
             weights if apply_router_weight_on_input else None, top_k, group_size, cache1)
-    cache2 = torch.empty(m * top_k, gate_up // 2, dtype=hidden_states.dtype, device=hidden_states.device)
-    swiglu(cache2, cache1, clamp_limit)
     cache3 = torch.empty(m, top_k, hidden, dtype=hidden_states.dtype, device=hidden_states.device)
-    _launch(cache2, w2, w2_scale, w2_zp, ids,
-            None if apply_router_weight_on_input else weights, 1, group_size, cache3.view(m * top_k, hidden))
+    _launch(cache1, w2, w2_scale, w2_zp, ids,
+            None if apply_router_weight_on_input else weights, 1, group_size, cache3.view(m * top_k, hidden),
+            swiglu=True, clamp_limit=clamp_limit)
     if out is None:
         out = torch.empty_like(hidden_states)
     ops.moe_sum(cache3, out)
