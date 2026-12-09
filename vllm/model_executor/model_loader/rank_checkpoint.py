@@ -12,8 +12,8 @@ while all of this still matches; anything else loads normally and rebuilds it:
   parallel and cache configuration minus the fields in `RUNTIME_FIELDS`, the loader, and the
   versions of the packages in `PACKAGES`;
 - its metadata: the parameter schema, the content hash of every source file that ran during model
-  init and `load_weights`, and the value of every environment variable read during them (with the
-  file tree of any value that names a path under /models).
+  init and `load_weights`, and the value of every `VLLM_` setting read during them and of any variable
+  naming a path under /models, with that path's file tree (`weight_env`).
 Every rank must have a valid file for any rank to use its own, so ranks never diverge.
 
 Proof: a building start stores a fingerprint of every module's state after `load_weights`
@@ -82,7 +82,7 @@ RUNTIME_FIELDS = re.compile(
     r"served_model_name|max_model_len|max_logprobs|logprobs_mode|generation_config|tokenizer|"
     r"enforce_eager|max_seq_len_to_capture|disable_log|_log_|(^|_)rank$|data_parallel_index"
 )
-RUNTIME_ENV = re.compile(r"PORT|_IP$|ADDR|MASTER|HOSTNAME|^PWD$|^OLDPWD$|^SHLVL$|^_$|FINGERPRINT")
+RUNTIME_ENV = re.compile(r"PORT|_IP$|ADDR|MASTER|FINGERPRINT|USAGE_STATS|MULTIPROC|OMP_NUM_THREADS|TARGET_DEVICE|LOG|CUDAGRAPH")
 SOURCE_ROOTS = tuple(
     {str(Path(__file__).resolve().parents[2])}
     | {sysconfig.get_paths()[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")}
@@ -251,7 +251,7 @@ class Plan:
                 logger.info("Rank checkpoint %s predates a change to %s", self.path, source)
                 return False
         for name, digest in json.loads(metadata["env"]).items():
-            if _env_digest(name) != digest:
+            if weight_env(name) and _env_digest(name) != digest:
                 logger.info("Rank checkpoint %s was built with another value of %s", self.path, name)
                 return False
         return True
@@ -331,8 +331,8 @@ class Plan:
         metadata = {
             "schema": schema,
             "files": json.dumps(_source_digests(record.files), sort_keys=True),
-            "env": json.dumps({name: _env_digest(name) for name in sorted(record.env)
-                               if not RUNTIME_ENV.search(name)}, sort_keys=True),
+            "env": json.dumps({name: _env_digest(name) for name in sorted(record.env) if weight_env(name)},
+                              sort_keys=True),
             "fingerprint": json.dumps(_fingerprint(model), sort_keys=True),
         }
         _write(self.path, entries, metadata)
@@ -461,15 +461,31 @@ def _source_digests(files: set[str]) -> dict[str, str]:
             if path.startswith(SOURCE_ROOTS) and os.path.isfile(path)}
 
 
+def weight_env(name: str) -> bool:
+    """Whether an environment variable read during the build can change the weights: a `VLLM_`
+    setting outside `RUNTIME_ENV`, or any variable naming a path under /models."""
+    return (name.startswith("VLLM_") and not RUNTIME_ENV.search(name)) or _models_path(os.environ.get(name)) is not None
+
+
+def _models_path(value: str | None) -> Path | None:
+    if not value or not value.startswith("/"):
+        return None
+    candidate = Path(value)
+    if not candidate.exists():
+        return None
+    resolved = candidate.resolve()
+    inside = ROOT.parent in resolved.parents and ROOT not in (resolved, *resolved.parents)
+    return candidate if inside else None
+
+
 def _env_digest(name: str) -> str | None:
     value = os.environ.get(name)
     if value is None:
         return None
     digest = hashlib.sha256(value.encode())
-    candidate = Path(value)
-    if candidate.is_absolute() and candidate.exists() and ROOT.parent in candidate.resolve().parents \
-            and ROOT not in (candidate.resolve(), *candidate.resolve().parents):
-        digest.update(_path_tree(candidate).encode())
+    path = _models_path(value)
+    if path is not None:
+        digest.update(_path_tree(path).encode())
     return digest.hexdigest()[:16]
 
 

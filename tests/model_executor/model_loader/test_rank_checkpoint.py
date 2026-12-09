@@ -240,3 +240,15 @@ def test_a_read_missing_state_is_refused_and_its_files_deleted(key_dir):
     assert refused["first_differing"] == ["<model>::table"]
     assert not plan.path.exists() and not plan.verified.exists()
     assert not plan.usable()
+
+
+def test_only_vllm_settings_and_model_paths_can_invalidate_a_checkpoint(root, monkeypatch):
+    table = root.parent / "ngram-int4"
+    table.mkdir()
+    monkeypatch.setenv("VLLM_TABLE_DIR", str(table))
+    monkeypatch.setenv("OTHER_TABLE_DIR", str(table))
+    monkeypatch.setenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE")
+    assert rank_checkpoint.weight_env("VLLM_GFX906_INT4_LINEAR")
+    assert rank_checkpoint.weight_env("VLLM_TABLE_DIR") and rank_checkpoint.weight_env("OTHER_TABLE_DIR")
+    assert not rank_checkpoint.weight_env("FLASH_ATTENTION_TRITON_AMD_ENABLE")
+    assert not rank_checkpoint.weight_env("PATH") and not rank_checkpoint.weight_env("VLLM_NO_USAGE_STATS")
