@@ -8,6 +8,20 @@ point is exact and the scale multiply rounds once, so the dequantized weights eq
 bit for bit. The pairs hold nibbles k and k + 4 of a word, so the activations are reordered to match
 within every eight elements before the first GEMM, and the first GEMM stores its outputs in that order
 so the activation between the two GEMMs needs no reorder.
+
+Hy4-flash's expert shapes (`EXPERT_TILE`) take the expert-tile kernels instead, because the kernel above
+dequantizes each weight pair for only TM tokens and loads every activation once per lane along N, which
+held it to ~6 TFLOP/s at one wave per SIMD. There an expert's sorted rows are cut into tiles of
+`TILE_TOKENS`, and each lane owns TN weight rows for every token of a tile, so a dequantized pair feeds a
+whole tile. The activations a wave multiplies are the same in every lane: `_stage_tile_activations`
+copies each tile's rows transposed, k-pair by token, and the GEMM reads them through a constant-space
+pointer so that they arrive by scalar loads and enter `v_dot2_f32_f16` as its SGPR operand. Nibbles 1/5
+and 3/7 of a word are read in place as 1024 + 16 n, which saves the shift; the factor 16 survives the
+exact zero-point subtraction and the scale multiply, and the staged activation pairs at those positions
+are divided by 16 to cancel it, exact unless that makes them subnormal. A tile with at most half its
+rows live runs at half width. The gate-up GEMM keeps a gate row and its up row in the same lane and
+applies the SwiGLU as it stores, writing the activation already staged for the down GEMM, whose
+epilogue applies the routed weight and scatters by pair.
 """
 
 import torch
@@ -20,12 +34,15 @@ from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.gfx906_moe_decode import swiglu
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
-from vllm.triton_utils import triton
+from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
 GROUP = 32
 WORDS_PER_GROUP = gl.constexpr(GROUP // 8)
+PAIRS_PER_GROUP = gl.constexpr(GROUP // 2)
+TILE_TOKENS = 32
+STAGE_PAIRS = 64
 
 
 @gluon.jit
@@ -141,6 +158,179 @@ def _moe_int4_tiled_kernel(
              out.to(y_ptr.dtype.element_ty), mask=gl.expand_dims(n_y < N, 1) & gl.expand_dims(valid, 0))
 
 
+@gluon.jit
+def _dot2_uniform(w, x, acc):
+    return gl.inline_asm_elementwise("v_dot2_f32_f16 $0, $1, $2, $3", "=v,v,s,0", [w, x, acc],
+                                     dtype=gl.float32, is_pure=True, pack=1)
+
+
+@gluon.jit
+def _dequant_masked(word, mask, magic, zero_pair, scale_pair):
+    return gl.inline_asm_elementwise(
+        "v_and_or_b32 $0, $1, $2, $3\n\tv_pk_add_f16 $0, $0, $4 neg_lo:[0,1] neg_hi:[0,1]\n\t"
+        "v_pk_mul_f16 $0, $0, $5", "=&v,v,s,v,v,v", [word, mask, magic, zero_pair, scale_pair],
+        dtype=gl.int32, is_pure=True, pack=1)
+
+
+@gluon.jit
+def _row_words(v, layout: gl.constexpr):
+    a, b = gl.split(gl.reshape(v, [v.shape[0], 2, 2]))
+    v0, v2 = gl.split(a)
+    v1, v3 = gl.split(b)
+    return (gl.convert_layout(v0, layout), gl.convert_layout(v1, layout), gl.convert_layout(v2, layout),
+            gl.convert_layout(v3, layout))
+
+
+@gluon.jit
+def _group_weights(w32, w_off, s16, s_off, z8, z_off, z_shift, g, HAS_ZP: gl.constexpr,
+                   LROW: gl.constexpr):
+    words = _row_words(cdna3.buffer_load(w32 + g * WORDS_PER_GROUP, w_off), LROW)
+    s = cdna3.buffer_load(s16 + g, s_off).to(gl.int32) & 0xFFFF
+    if HAS_ZP:
+        z = (cdna3.buffer_load(z8 + g, z_off).to(gl.int32) >> z_shift) & 0xF
+    else:
+        z = gl.full(s.shape, 8, gl.int32, LROW)
+    return words, s | (s << 16), (z | (z << 16)) | 0x64006400, ((z << 4) | (z << 20)) | 0x64006400
+
+
+@gluon.jit
+def _accumulate_word(acc, word, x_words, x_off, zero_even, zero_odd, scale_pair, low, high, magic):
+    shifted = word >> 8
+    for j in gl.static_range(4):
+        source = word if j < 2 else shifted
+        mask = low if j % 2 == 0 else high
+        zero = zero_even if j % 2 == 0 else zero_odd
+        d = _dequant_masked(source, mask, magic, zero, scale_pair)
+        x = gl.load(x_words + x_off + j * acc.shape[1])
+        acc = _dot2_uniform(gl.expand_dims(d, 1), gl.expand_dims(x, 0), acc)
+    return acc
+
+
+@gluon.jit
+def _expert_tile(x_ptr, w_ptr, s_ptr, z_ptr, sorted_ptr, tw_ptr, y_ptr, tile, expert,
+                 N, G, num_pairs, stride_we4, stride_wn4, stride_se, stride_sn, stride_ze, stride_zn,
+                 stride_ym, GATE_UP: gl.constexpr, HAS_ZP: gl.constexpr, CLAMP: gl.constexpr,
+                 LIMIT: gl.constexpr, TN: gl.constexpr, TT: gl.constexpr, T: gl.constexpr):
+    NW: gl.constexpr = gl.num_warps()
+    LACC: gl.constexpr = gl.BlockedLayout([TN, TT], [64, 1], [NW, 1], [1, 0])
+    LROW: gl.constexpr = gl.SliceLayout(1, LACC)
+    LTOK: gl.constexpr = gl.SliceLayout(0, LACC)
+    LW: gl.constexpr = gl.BlockedLayout([TN, 4], [64, 1], [NW, 1], [1, 0])
+    BLOCK: gl.constexpr = TN * 64 * NW
+    n0 = gl.program_id(0) * BLOCK
+    loaded = gl.maximum(expert, 0).to(gl.int64)
+
+    rows_w = n0 + gl.arange(0, BLOCK, layout=gl.SliceLayout(1, LW))
+    w_off = gl.expand_dims(rows_w * stride_wn4, 1) + gl.expand_dims(gl.arange(0, 4, layout=gl.SliceLayout(0, LW)), 0)
+    w_off = gl.max_contiguous(gl.multiple_of(w_off, [1, 4]), [1, 4])
+    rows = n0 + gl.arange(0, BLOCK, layout=LROW)
+    s_off = rows * stride_sn
+    z_off = (rows // 2) * stride_zn
+    z_shift = (rows % 2) * 4
+    w32 = w_ptr.to(gl.pointer_type(gl.int32)) + loaded * stride_we4
+    s16 = s_ptr.to(gl.pointer_type(gl.int16)) + loaded * stride_se
+    z8 = z_ptr.to(gl.pointer_type(gl.uint8)) + loaded * stride_ze
+    w32_up = w32 + N * stride_wn4
+    s16_up = s16 + N * stride_sn
+    z8_up = z8 + (N // 2) * stride_zn
+
+    pair_count = G * PAIRS_PER_GROUP
+    x_words = (x_ptr.to(gl.int64, bitcast=True).to(gl.pointer_type(gl.int32, 4), bitcast=True)
+               + tile * (pair_count * T))
+    t = gl.arange(0, TT, layout=LTOK)
+    low = gl.full([BLOCK], 0x000F000F, gl.int32, LROW)
+    high = gl.full([BLOCK], 0x00F000F0, gl.int32, LROW)
+    magic = gl.full([BLOCK], 0x64006400, gl.int32, LROW)
+
+    acc = gl.zeros((BLOCK, TT), gl.float32, LACC)
+    acc_up = gl.zeros((BLOCK, TT), gl.float32, LACC)
+    for g in range(G):
+        words, scale_pair, zero_even, zero_odd = _group_weights(w32, w_off, s16, s_off, z8, z_off, z_shift, g,
+                                                                HAS_ZP, LROW)
+        if GATE_UP:
+            words_up, scale_up, zero_even_up, zero_odd_up = _group_weights(w32_up, w_off, s16_up, s_off, z8_up,
+                                                                           z_off, z_shift, g, HAS_ZP, LROW)
+        for u in gl.static_range(WORDS_PER_GROUP):
+            x_off = (g * PAIRS_PER_GROUP + u * 4) * T + t
+            acc = _accumulate_word(acc, words[u], x_words, x_off, zero_even, zero_odd, scale_pair, low, high,
+                                   magic)
+            if GATE_UP:
+                acc_up = _accumulate_word(acc_up, words_up[u], x_words, x_off, zero_even_up, zero_odd_up,
+                                          scale_up, low, high, magic)
+
+    if GATE_UP:
+        gate = acc.to(gl.float16).to(gl.float32)
+        up = acc_up.to(gl.float16).to(gl.float32)
+        if CLAMP:
+            gate = gl.minimum(gate, LIMIT)
+            up = gl.minimum(gl.maximum(up, -LIMIT), LIMIT)
+        act = (gate / (1.0 + gl.exp(-gate))).to(gl.float16) * up.to(gl.float16)
+        unshift = gl.where(rows % 2 == 1, 0.0625, 1.0).to(gl.float16)
+        act = act * gl.expand_dims(unshift, 1)
+        if expert < 0:
+            act = gl.zeros_like(act)
+        in_block = rows % 8
+        pair = 4 * (rows // 8) + in_block % 4
+        out_pairs = N // 2
+        offset = ((tile * out_pairs + gl.expand_dims(pair, 1)) * T + gl.expand_dims(t, 0)) * 2 + gl.expand_dims(
+            in_block // 4, 1)
+        gl.store(y_ptr + offset, act.to(y_ptr.dtype.element_ty))
+    else:
+        pair_t = gl.load(sorted_ptr + tile * T + t)
+        valid = pair_t < num_pairs
+        routed = gl.load(tw_ptr + pair_t, mask=valid, other=0.0).to(gl.float32)
+        out = acc * gl.expand_dims(routed, 0)
+        if expert < 0:
+            out = gl.zeros_like(out)
+        gl.store(y_ptr + gl.expand_dims(pair_t, 0) * stride_ym + gl.expand_dims(rows, 1),
+                 out.to(y_ptr.dtype.element_ty), mask=gl.expand_dims(rows < N, 1) & gl.expand_dims(valid, 0))
+
+
+@gluon.jit
+def _moe_int4_expert_tile_kernel(
+    x_ptr, w_ptr, s_ptr, z_ptr, sorted_ptr, expert_ptr, padded_ptr, tw_ptr, y_ptr,
+    N, G, num_pairs, stride_we4, stride_wn4, stride_se, stride_sn, stride_ze, stride_zn, stride_ym,
+    GATE_UP: gl.constexpr, HAS_ZP: gl.constexpr, CLAMP: gl.constexpr, LIMIT: gl.constexpr,
+    TN: gl.constexpr, T: gl.constexpr,
+):
+    tile = gl.program_id(1)
+    if tile * T >= gl.load(padded_ptr):
+        return
+    expert = gl.load(expert_ptr + tile)
+    LT: gl.constexpr = gl.BlockedLayout([T], [64], [gl.num_warps()], [0])
+    live = gl.sum((gl.load(sorted_ptr + tile * T + gl.arange(0, T, layout=LT)) < num_pairs).to(gl.int32), axis=0)
+    if live > T // 2:
+        _expert_tile(x_ptr, w_ptr, s_ptr, z_ptr, sorted_ptr, tw_ptr, y_ptr, tile, expert, N, G, num_pairs,
+                     stride_we4, stride_wn4, stride_se, stride_sn, stride_ze, stride_zn, stride_ym,
+                     GATE_UP, HAS_ZP, CLAMP, LIMIT, TN, T, T)
+    else:
+        _expert_tile(x_ptr, w_ptr, s_ptr, z_ptr, sorted_ptr, tw_ptr, y_ptr, tile, expert, N, G, num_pairs,
+                     stride_we4, stride_wn4, stride_se, stride_sn, stride_ze, stride_zn, stride_ym,
+                     GATE_UP, HAS_ZP, CLAMP, LIMIT, TN, T // 2, T)
+
+
+@triton.jit
+def _stage_tile_activations(x_ptr, sorted_ptr, padded_ptr, out_ptr, num_pairs, stride_xm, pair_count,
+                            TOP_K: tl.constexpr, T: tl.constexpr, BLOCK_P: tl.constexpr):
+    tile = tl.program_id(0)
+    if tile * T >= tl.load(padded_ptr):
+        return
+    t = tl.arange(0, T)
+    pair = tl.load(sorted_ptr + tile * T + t)
+    valid = pair < num_pairs
+    row = tl.where(valid, pair // TOP_K, 0).to(tl.int64)
+    p = tl.program_id(1) * BLOCK_P + tl.arange(0, BLOCK_P)
+    in_range = p < pair_count
+    k_low = 8 * (p // 4) + p % 4
+    mask = in_range[:, None] & valid[None, :]
+    low = tl.load(x_ptr + row[None, :] * stride_xm + k_low[:, None], mask=mask, other=0.0)
+    high = tl.load(x_ptr + row[None, :] * stride_xm + k_low[:, None] + 4, mask=mask, other=0.0)
+    unshift = tl.where(p % 2 == 1, 0.0625, 1.0).to(tl.float16)[:, None]
+    low = (low * unshift).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+    high = (high * unshift).to(tl.int16, bitcast=True).to(tl.int32) << 16
+    tl.store(out_ptr + (tile * pair_count + p[:, None]) * T + t[None, :], low | high, mask=in_range[:, None])
+
+
 TILED: dict[tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int]]] = {
     (320, 2560): {2: (8, 8, 4, 1, 16, 1, 2), 4: (8, 8, 4, 1, 16, 1, 2), 8: (8, 8, 4, 1, 16, 1, 2), 16: (8, 8, 4, 1, 16, 1, 2), 40: (8, 8, 4, 1, 16, 1, 2)},
     (768, 1536): {8: (8, 8, 8, 1, 8, 1, 1), 16: (8, 8, 8, 1, 8, 1, 1), 32: (8, 8, 8, 1, 8, 1, 1), 64: (8, 8, 8, 1, 8, 1, 1)},
@@ -149,6 +339,10 @@ TILED: dict[tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int]]
 }
 
 DEFAULT_SHAPE = (2, 8, 64, 1, 1, 1, 2)
+
+EXPERT_TILE: dict[tuple[int, int], tuple[tuple[int, int], tuple[int, int]]] = {
+    (1536, 768): ((1, 1), (1, 1)),
+}
 
 
 def reorder_pairs(x: torch.Tensor) -> torch.Tensor:
@@ -183,6 +377,62 @@ def launch(x, w, scale, zero, topk_weights, sorted_ids, expert_ids, padded, top_
     )
 
 
+def stage_tile_activations(x: torch.Tensor, sorted_ids: torch.Tensor, padded: torch.Tensor, top_k: int,
+                           num_pairs: int) -> torch.Tensor:
+    tiles = sorted_ids.numel() // TILE_TOKENS
+    pair_count = x.size(1) // 2
+    staged = torch.empty(tiles, pair_count, TILE_TOKENS, dtype=torch.int32, device=x.device)
+    _stage_tile_activations[(tiles, triton.cdiv(pair_count, STAGE_PAIRS))](
+        x, sorted_ids, padded, staged, num_pairs, x.stride(0), pair_count,
+        TOP_K=top_k, T=TILE_TOKENS, BLOCK_P=STAGE_PAIRS, num_warps=4,
+    )
+    return staged
+
+
+def launch_expert_tile(x_tiles, w, scale, zero, topk_weights, sorted_ids, expert_ids, padded, num_pairs, out,
+                       n, gate_up, shape, clamp_limit):
+    tn, num_warps = shape
+    block_n = tn * 64 * num_warps
+    assert n % block_n == 0, (n, block_n)
+    z = zero if zero is not None else w
+    tw = topk_weights if topk_weights is not None else scale
+    _moe_int4_expert_tile_kernel[(n // block_n, sorted_ids.numel() // TILE_TOKENS)](
+        x_tiles, w, scale, z, sorted_ids, expert_ids, padded, tw, out,
+        n, scale.size(2), num_pairs, w.stride(0) // 4, w.stride(1) // 4, scale.stride(0), scale.stride(1),
+        z.stride(0), z.stride(1) if zero is not None else 0, out.stride(0) if not gate_up else 0,
+        GATE_UP=gate_up, HAS_ZP=zero is not None, CLAMP=clamp_limit is not None,
+        LIMIT=float(clamp_limit) if clamp_limit is not None else 0.0, TN=tn, T=TILE_TOKENS,
+        num_warps=num_warps,
+    )
+
+
+def expert_tile_experts(hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, topk_weights, topk_ids,
+                        out, clamp_limit, shapes):
+    m, hidden = hidden_states.shape
+    top_k = topk_ids.size(1)
+    num_experts, gate_up = w1.size(0), w1.size(1)
+    inter = gate_up // 2
+    pairs = m * top_k
+    sorted_ids, expert_ids, padded = moe_align_block_size(topk_ids, TILE_TOKENS, num_experts)
+    if sorted_ids.numel() % TILE_TOKENS:
+        sorted_ids = torch.nn.functional.pad(sorted_ids, (0, TILE_TOKENS - sorted_ids.numel() % TILE_TOKENS),
+                                             value=pairs)
+    weights = topk_weights.reshape(-1)
+    if not weights.is_contiguous():
+        weights = weights.contiguous()
+    staged = stage_tile_activations(hidden_states, sorted_ids, padded, top_k, pairs)
+    act = torch.empty(staged.size(0), inter // 2, TILE_TOKENS, dtype=torch.int32, device=hidden_states.device)
+    launch_expert_tile(staged, w1, w1_scale, w1_zp, None, sorted_ids, expert_ids, padded, pairs,
+                       act.view(torch.float16), inter, True, shapes[0], clamp_limit)
+    cache3 = torch.empty(m, top_k, hidden, dtype=hidden_states.dtype, device=hidden_states.device)
+    launch_expert_tile(act, w2, w2_scale, w2_zp, weights, sorted_ids, expert_ids, padded, pairs,
+                       cache3.view(pairs, hidden), hidden, False, shapes[1], clamp_limit)
+    if out is None:
+        out = torch.empty_like(hidden_states)
+    ops.moe_sum(cache3, out)
+    return out
+
+
 def _vector_aligned(t: torch.Tensor) -> bool:
     return (t.data_ptr() % 16 == 0 and t.stride(-1) == 1
             and all(st * t.element_size() % 16 == 0 for st in t.stride()[:-1]))
@@ -210,9 +460,15 @@ def prefill_experts(
     shapes: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     out: torch.Tensor | None = None,
     clamp_limit: float | None = None,
+    tile_shapes: tuple[tuple[int, int], tuple[int, int]] | None = None,
 ) -> torch.Tensor:
-    logger.info_once("gfx906 fast path: register-tiled int4 MoE experts at prefill")
     m, hidden = hidden_states.shape
+    tile_shapes = tile_shapes or (None if shapes else EXPERT_TILE.get((hidden, w1.size(1))))
+    if tile_shapes:
+        logger.info_once("gfx906 fast path: expert-tile int4 MoE experts at prefill")
+        return expert_tile_experts(hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, topk_weights,
+                                   topk_ids, out, clamp_limit, tile_shapes)
+    logger.info_once("gfx906 fast path: register-tiled int4 MoE experts at prefill")
     top_k = topk_ids.size(1)
     num_experts, gate_up = w1.size(0), w1.size(1)
     inter = gate_up // 2
