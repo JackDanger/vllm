@@ -143,8 +143,10 @@ class CudaGraphManager:
         decode_query_len: int,
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
+        follows_dynamic_speculation: bool = True,
     ):
         self.vllm_config = vllm_config
+        self.follows_dynamic_speculation = follows_dynamic_speculation
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -233,7 +235,8 @@ class CudaGraphManager:
         # to capture graphs for all possible values during decode.
         speculative_config = self.vllm_config.speculative_config
         if (
-            speculative_config
+            self.follows_dynamic_speculation
+            and speculative_config
             and speculative_config.uses_dynamic_speculative_decoding()
         ):
             # decode_query_len = num_speculative_steps + num_new_sampled_tokens

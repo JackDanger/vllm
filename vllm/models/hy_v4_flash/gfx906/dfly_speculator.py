@@ -172,7 +172,11 @@ class HYV4FlashGfx906DFlySpeculator(DraftModelSpeculator):
             else CUDAGraphMode.FULL_DECODE_ONLY
         )
         self.cudagraph_manager = CudaGraphManager(
-            self.vllm_config, self.device, mode, decode_query_len=self.query_width
+            self.vllm_config,
+            self.device,
+            mode,
+            decode_query_len=self.query_width,
+            follows_dynamic_speculation=False,
         )
 
     @torch.inference_mode()
