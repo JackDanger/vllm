@@ -370,19 +370,6 @@ def _select_kernel(
         tl.store(chosen_ptr + token * chosen_stride + rank, groups.to(tl.int64), mask=keep)
 
 
-def stable_topk(logits: torch.Tensor, budget: int) -> torch.Tensor:
-    """The `budget` highest-scoring groups of every row, ties broken toward lower groups as in `select_groups`,
-    in descending score order. `torch.topk`'s multi-block radix select returns any of the tied groups at the
-    cut, and scores tie exactly (sums of ReLUs at 0.0) once a row has more complete groups than the budget,
-    so identical requests attended different positions. Each fp32 score's order-preserving bits (-0.0 counted
-    as 0.0) sit above its reversed group index, so no two keys tie."""
-    bits = (logits + 0.0).contiguous().view(torch.int32).to(torch.int64)
-    ordered = torch.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
-    width = logits.shape[-1]
-    reversed_index = width - 1 - torch.arange(width, device=logits.device, dtype=torch.int64)
-    return ((ordered << 32) | reversed_index).topk(budget, dim=-1).indices
-
-
 def select_groups(logits: torch.Tensor, slots: torch.Tensor, positions: torch.Tensor, ratio: int,
                   budget: int) -> torch.Tensor:
     """The `budget` highest-scoring groups of every row with more than `budget`

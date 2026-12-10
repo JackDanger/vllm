@@ -37,7 +37,6 @@ from .indexpool import (
     prepare_query,
     score_groups,
     select_groups,
-    stable_topk,
     write_keys,
 )
 
@@ -182,7 +181,7 @@ class FlashGfx906Indexer(nn.Module):
                     logits, slots[begin:end], positions[begin:end], self.ratio, self.group_budget
                 )
             else:
-                chosen = stable_topk(logits, self.group_budget)
+                chosen = logits.topk(self.group_budget, dim=-1).indices
             part = assemble_selection(
                 chosen, slots[begin:end], positions[begin:end], self.ratio,
                 self.group_budget, self.width,
