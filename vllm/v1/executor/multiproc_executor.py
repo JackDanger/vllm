@@ -11,7 +11,7 @@ import traceback
 import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, InvalidStateError
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -108,6 +108,20 @@ class FutureWrapper(Future):
                 self.set_exception(e)
 
 
+def _starts_workers_together(vllm_config: VllmConfig, inherited_fds: list[int] | None) -> bool:
+    """Whether workers can be started from parallel threads.
+
+    A spawned worker reads the rest of its pickled arguments only after it has re-imported the parent's
+    `__main__` (the API server, ~13 s), and they outgrow the pipe's buffer, so starting four in a row held
+    the engine ~13 s per worker. Forked workers inherit the descriptors of those started before them, and the
+    CPU backend's OpenMP setup and NUMA binding change process-wide state while a worker starts, so those keep
+    the sequential start."""
+    from vllm.platforms import current_platform
+
+    return (inherited_fds is None and not current_platform.is_cpu()
+            and not vllm_config.parallel_config.numa_bind)
+
+
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
 
@@ -186,26 +200,33 @@ class MultiprocExecutor(Executor):
 
             # For CPU backend only, to setup OpenMP threads affinity
             cpu_omp_manager = OMPProcessManager(self.vllm_config)
-            for local_rank in range(self.local_world_size):
+
+            def start_worker(local_rank: int) -> UnreadyWorkerProcHandle:
                 global_rank = global_start_rank + local_rank
-                is_driver_worker = self._is_driver_worker(global_rank)
                 with cpu_omp_manager.configure_omp_envs(
                     rank=global_rank, local_rank=local_rank
                 ):
-                    unready_worker_handle = WorkerProc.make_worker_process(
+                    return WorkerProc.make_worker_process(
                         vllm_config=self.vllm_config,
                         local_rank=local_rank,
                         rank=global_rank,
                         distributed_init_method=distributed_init_method,
                         input_shm_handle=scheduler_output_handle,
                         shared_worker_lock=shared_worker_lock,
-                        is_driver_worker=is_driver_worker,
+                        is_driver_worker=self._is_driver_worker(global_rank),
                         inherited_fds=inherited_fds,
                     )
-                unready_workers.append(unready_worker_handle)
-                if inherited_fds is not None:
-                    inherited_fds.append(unready_worker_handle.death_writer.fileno())
-                    inherited_fds.append(unready_worker_handle.ready_pipe.fileno())
+
+            if _starts_workers_together(self.vllm_config, inherited_fds):
+                with ThreadPoolExecutor(max_workers=self.local_world_size) as pool:
+                    unready_workers.extend(pool.map(start_worker, range(self.local_world_size)))
+            else:
+                for local_rank in range(self.local_world_size):
+                    unready_worker_handle = start_worker(local_rank)
+                    unready_workers.append(unready_worker_handle)
+                    if inherited_fds is not None:
+                        inherited_fds.append(unready_worker_handle.death_writer.fileno())
+                        inherited_fds.append(unready_worker_handle.ready_pipe.fileno())
 
             # Workers must be created before wait_for_ready to avoid
             # deadlock, since worker.init_device() does a device sync.
