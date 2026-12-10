@@ -7,7 +7,10 @@ whichever measured fastest:
 
 - the register-tiled dot2 kernel (Gluon) gives every lane a TN x TM block of outputs and a strip of
   K split across WK lanes, multiplies fp16 pairs with `v_dot2_f32_f16`, and addresses the weight
-  and activations with buffer loads, so its inner loop is loads and dot2 with no address arithmetic;
+  and activations with buffer loads, so its inner loop is loads and dot2 with no address arithmetic.
+  A lane reads VEC consecutive words of each row per step (a shape's optional ninth field, 1 when
+  absent): with one word every load is a 4-byte `buffer_load_dword`, too few bytes in flight per wave
+  to stream a large weight at HBM bandwidth; four make them 16-byte `dwordx4`;
 - the broadcast dot2 kernel streams each weight tile once for all rows, the fastest at one or two;
 - a tiled `tl.dot` kernel, for the shapes neither dot2 kernel wins.
 
@@ -129,15 +132,15 @@ def _gl_dot2(a, b, c):
 def _register_tiled_kernel(
     x_ptr, w_ptr, b_ptr, y_ptr, M, N, K2, stride_xm2, stride_wn2, stride_ym,
     HAS_BIAS: gl.constexpr, TN: gl.constexpr, TM: gl.constexpr, WN: gl.constexpr, WM: gl.constexpr,
-    WK: gl.constexpr, UNROLL: gl.constexpr, WARPS_K: gl.constexpr,
+    WK: gl.constexpr, UNROLL: gl.constexpr, WARPS_K: gl.constexpr, VEC: gl.constexpr,
 ):
     NW: gl.constexpr = gl.num_warps()
-    L3: gl.constexpr = gl.BlockedLayout([TN, TM, 1], [WN, WM, WK], [NW // WARPS_K, 1, WARPS_K], [2, 1, 0])
+    L3: gl.constexpr = gl.BlockedLayout([TN, TM, VEC], [WN, WM, WK], [NW // WARPS_K, 1, WARPS_K], [2, 1, 0])
     LW: gl.constexpr = gl.SliceLayout(1, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
     LY: gl.constexpr = gl.SliceLayout(2, L3)
     BLOCK_N: gl.constexpr = TN * WN * (NW // WARPS_K)
-    KT: gl.constexpr = WK * WARPS_K
+    KT: gl.constexpr = VEC * WK * WARPS_K
     ROWS: gl.constexpr = TM * WM
     STEP: gl.constexpr = KT * UNROLL
 
@@ -192,7 +195,7 @@ def _small_m_gemm_kernel(
              mask=(m[:, None] < M) & (n[None, :] < N))
 
 
-REGISTER_TILED: dict[tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int, int]]] = {
+REGISTER_TILED: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     (1, 2560): {2: (2, 2, 1, 1, 64, 2, 8, 8), 4: (2, 4, 1, 1, 64, 1, 8, 8), 8: (1, 8, 1, 1, 64, 2, 8, 8), 16: (1, 8, 1, 2, 32, 1, 8, 8), 32: (1, 32, 1, 1, 64, 1, 4, 4), 64: (1, 64, 1, 1, 64, 1, 4, 4)},
     (16, 3072): {1: (2, 1, 1, 1, 64, 2, 8, 8), 4: (2, 4, 1, 1, 64, 1, 8, 8)},
     (24, 2560): {2: (2, 2, 1, 1, 64, 2, 8, 8), 4: (2, 4, 1, 1, 64, 1, 8, 8), 8: (1, 8, 1, 1, 64, 2, 8, 8), 16: (1, 16, 1, 1, 64, 1, 4, 4), 32: (1, 32, 1, 1, 64, 1, 4, 4), 64: (1, 64, 1, 1, 64, 1, 4, 4)},
@@ -230,21 +233,23 @@ REGISTER_TILED: dict[tuple[int, int], dict[int, tuple[int, int, int, int, int, i
 }
 
 
-def _register_tiled_shape(m: int, n: int, k: int) -> tuple[int, int, int, int, int, int, int, int] | None:
+def _register_tiled_shape(m: int, n: int, k: int) -> tuple[int, ...] | None:
     by_rows = REGISTER_TILED.get((n, k))
     return by_rows.get(triton.next_power_of_2(m)) if by_rows else None
 
 
 def _register_tiled_gemm(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, y: torch.Tensor,
-                         shape: tuple[int, int, int, int, int, int, int, int]):
+                         shape: tuple[int, ...]):
+    """`shape` is (TN, TM, WN, WM, WK, UNROLL, WARPS_K, num_warps[, VEC]), VEC 1 when absent."""
     m, k = x2.shape
     n = weight.size(0)
-    tn, tm, wn, wm, wk, unroll, warps_k, num_warps = shape
+    tn, tm, wn, wm, wk, unroll, warps_k, num_warps = shape[:8]
+    vec = shape[8] if len(shape) > 8 else 1
     _register_tiled_kernel[(triton.cdiv(n, tn * wn * (num_warps // warps_k)),)](
         x2, weight, bias if bias is not None else weight, y, m, n, k // 2,
         x2.stride(0) // 2, weight.stride(0) // 2, y.stride(0),
         HAS_BIAS=bias is not None, TN=tn, TM=tm, WN=wn, WM=wm, WK=wk, UNROLL=unroll, WARPS_K=warps_k,
-        num_warps=num_warps,
+        VEC=vec, num_warps=num_warps,
     )
 
 
