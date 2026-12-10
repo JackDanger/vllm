@@ -25,6 +25,12 @@ while all of this still matches; anything else loads normally and rebuilds it:
   (`weight_env`).
 Every rank must have a valid file for any rank to use its own, so ranks never diverge.
 
+Sets: one static key keeps up to `MAX_SETS` builds side by side, named `<stem>-rank<r>-<key>-<set>` where the set is
+a digest of rank 0's recorded code, environment and schema, so a build whose weight-loading code differs (a
+candidate beside the base) is written beside the other instead of over it. A start reads the newest set that is
+valid on every rank, in the order rank 0 lists them; a file named before sets is the oldest set. Building evicts
+this key's oldest sets down to `MAX_SETS - 1` before it writes, and every other key's files as before.
+
 Proof: a building start stores a fingerprint of every module's state after `load_weights`
 (parameters, all buffers, tensor and plain attributes, nested containers, which tensors alias
 which). The first start that reads the file recomputes it for the members the build recorded (members a newer
@@ -88,6 +94,8 @@ _MODULE_FILES: dict[str, types.ModuleType] = {}
 _UNIMPORTABLE: set[str] = set()
 NONE_SUBSET_NAMES = 6
 CODE_SCOPE = "vllm-tree:load_weights+weight-init:constants"
+SET_DIGITS = 12
+MAX_SETS = 2
 WEIGHT_CODE = re.compile(r"weight|loader|mapping|mapper", re.IGNORECASE)
 STALE_TEMP_SECONDS = 4 * 3600
 LOCK_DEADLINE_SECONDS = 15 * 60
@@ -115,7 +123,7 @@ SOURCE_ROOTS = tuple(
     | {sysconfig.get_paths()[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")}
 )
 
-_BASE = r"[A-Za-z_][A-Za-z0-9_]*-tp\d+-pp\d+-rank\d+-[0-9a-f]{20}"
+_BASE = r"[A-Za-z_][A-Za-z0-9_]*-tp\d+-pp\d+-rank\d+-[0-9a-f]{20}(?:-[0-9a-f]{12})?"
 CACHE_NAME = re.compile(rf"^{_BASE}\.safetensors$")
 VERIFIED_NAME = re.compile(rf"^{_BASE}\.safetensors\.verified$")
 REFUSED_NAME = re.compile(rf"^{_BASE}\.refused$")
@@ -263,7 +271,7 @@ def plan(loader, vllm_config, model_config) -> "Plan | None":
         logger.warning("Rank checkpoint: another rank cannot use the cache; loading normally")
     if not agreed:
         return None
-    checkpoint.expect_hit = _all_ranks(checkpoint.metadata_valid(), key)
+    checkpoint.choose()
     return checkpoint
 
 
@@ -274,6 +282,7 @@ class Plan:
     rank: int
     key: str
     expect_hit: bool = False
+    set_id: str | None = None
 
     @property
     def prefix(self) -> str:
@@ -281,7 +290,31 @@ class Plan:
 
     @property
     def path(self) -> Path:
-        return self.key_dir / f"{self.prefix}{self.key}.safetensors"
+        suffix = f"-{self.set_id}" if self.set_id else ""
+        return self.key_dir / f"{self.prefix}{self.key}{suffix}.safetensors"
+
+    def sets(self) -> list[str | None]:
+        """This rank's sets of this key, newest first; None is a file named before sets."""
+        if not self.key_dir.is_dir():
+            return []
+        pattern = re.compile(rf"^{re.escape(self.prefix + self.key)}(?:-([0-9a-f]{{{SET_DIGITS}}}))?\.safetensors$")
+        found = []
+        for entry in os.scandir(self.key_dir):
+            match = pattern.match(entry.name)
+            if match:
+                found.append((entry.stat(follow_symlinks=False).st_mtime, match.group(1)))
+        return [set_id for _, set_id in sorted(found, key=lambda item: item[0], reverse=True)]
+
+    def choose(self) -> bool:
+        """Selects the newest set valid on every rank, in rank 0's order; False (and no set) when none is."""
+        for set_id in _from_rank_zero(self.sets()):
+            self.set_id = set_id
+            if _all_ranks(self.metadata_valid(), f"{self.key}-{set_id}"):
+                self.expect_hit = True
+                return True
+        self.set_id = None
+        self.expect_hit = False
+        return False
 
     @property
     def verified(self) -> Path:
@@ -317,14 +350,10 @@ class Plan:
         metadata = _metadata(self.path)
         if metadata is None:
             return False
-        stale = _stale_code(metadata)
+        stale = _stale(metadata)
         if stale:
             logger.info("Rank checkpoint %s predates a change to %s", self.path, stale[0])
             return False
-        for name, digest in json.loads(metadata["env"]).items():
-            if weight_env(name) and _env_digest(name) != digest:
-                logger.info("Rank checkpoint %s was built with another value of %s", self.path, name)
-                return False
         return True
 
     def load(self, model: nn.Module, init: Recording, load_weights: Callable[[], None]) -> None:
@@ -335,11 +364,9 @@ class Plan:
             if _all_ranks(metadata.get("schema") == schema):
                 self._restore(model, state, json.loads(metadata["fingerprint"]))
                 return
-            logger.warning("Rank checkpoint %s has another parameter schema; loading normally and "
-                           "rebuilding it on the next start", self.path)
-            load_weights()
-            self._delete_own()
-            return
+            logger.warning("Rank checkpoint %s has another parameter schema; loading normally and building a "
+                           "set beside it", self.path)
+            self.expect_hit, self.set_id = False, None
         logger.info("Rank checkpoint %s is missing or stale on some rank; loading normally and building it",
                     self.path)
         with recording(True) as during:
@@ -389,10 +416,19 @@ class Plan:
         extras = model.rank_checkpoint_extras() if hasattr(model, "rank_checkpoint_extras") else {}
         entries = {**state, **{EXTRA_PREFIX + name: tensor for name, tensor in extras.items()}}
         size = sum(tensor.numel() * tensor.element_size() for tensor in entries.values())
+        metadata = {
+            "schema": schema,
+            "code": json.dumps(_code_digests(record.code), sort_keys=True),
+            "code_scope": CODE_SCOPE,
+            "env": json.dumps({name: _env_digest(name) for name in sorted(record.env) if weight_env(name)},
+                              sort_keys=True),
+        }
+        self.set_id = _from_rank_zero(hashlib.sha256(
+            json.dumps([metadata["code"], metadata["env"], schema]).encode()).hexdigest()[:SET_DIGITS])
         with _locked(self.key_dir, fcntl.LOCK_EX) as held:
             if held:
                 self._delete_own()
-                _evict(self.key_dir, self.prefix, self.key)
+                _evict(self.key_dir, self.prefix, self.key, self.set_id)
         _, world = _rank_and_world()
         free = shutil.disk_usage(self.key_dir).free
         fits = free >= size * world * DISK_HEADROOM
@@ -400,14 +436,7 @@ class Plan:
             logger.warning("Rank checkpoint not saved: %d ranks need %.1f GiB with 10%% headroom and %s has "
                            "%.1f GiB free", world, size * world * DISK_HEADROOM / 2**30, self.key_dir, free / 2**30)
             return
-        metadata = {
-            "schema": schema,
-            "code": json.dumps(_code_digests(record.code), sort_keys=True),
-            "code_scope": CODE_SCOPE,
-            "env": json.dumps({name: _env_digest(name) for name in sorted(record.env) if weight_env(name)},
-                              sort_keys=True),
-            "fingerprint": json.dumps(_fingerprint(model), sort_keys=True),
-        }
+        metadata["fingerprint"] = json.dumps(_fingerprint(model), sort_keys=True)
         _write(self.path, entries, metadata)
         logger.info("Saved the rank checkpoint %s (%.1f GiB) in %.1f s", self.path, size / 2**30,
                     time.perf_counter() - start)
@@ -442,6 +471,17 @@ def _rank_and_world() -> tuple[int, int]:
     if dist.is_initialized():
         return dist.get_rank(), dist.get_world_size()
     return 0, 1
+
+
+def _from_rank_zero(value):
+    """Rank 0's `value` on every rank (as is without distributed init)."""
+    if not (dist.is_initialized() and dist.get_world_size() > 1):
+        return value
+    from vllm.distributed.parallel_state import get_world_group
+
+    box = [value]
+    dist.broadcast_object_list(box, src=0, group=get_world_group().cpu_group)
+    return box[0]
 
 
 def _all_ranks(flag: bool, key: str | None = None) -> bool:
@@ -564,6 +604,16 @@ def _keyed(key: str, scope: str | None) -> bool:
     if scope == CODE_SCOPE:
         return True
     return _weight_code(qualname) or "__init__" not in qualname.split(".")
+
+
+def _stale(metadata: dict[str, str]) -> list[str]:
+    """Why a file cannot be read by this build: its recorded functions or files whose code changed, then the
+    settings and model paths that read differently now. `Plan.metadata_valid` and the CPU dry run both use it."""
+    changed = _stale_code(metadata)
+    for name, digest in json.loads(metadata.get("env", "{}")).items():
+        if weight_env(name) and _env_digest(name) != digest:
+            changed.append(f"setting {name}")
+    return changed
 
 
 def _stale_code(metadata: dict[str, str]) -> list[str]:
@@ -971,15 +1021,25 @@ def _locked(directory: Path, mode: int) -> Iterator[bool]:
         os.close(descriptor)
 
 
-def _evict(directory: Path, prefix: str, key: str) -> None:
-    """Deletes this rank's files of other keys and temporary files older than `STALE_TEMP_SECONDS`."""
+def _evict(directory: Path, prefix: str, key: str, building: str | None = None) -> None:
+    """Deletes this rank's files of other keys, this key's oldest sets beyond the `MAX_SETS - 1` newest other
+    than `building`, and temporary files older than `STALE_TEMP_SECONDS`."""
     now = time.time()
+    own = re.compile(rf"^{re.escape(prefix + key)}(?:-([0-9a-f]{{{SET_DIGITS}}}))?\.safetensors(\.verified)?$")
+    sets: dict[str | None, float] = {}
+    for entry in os.scandir(directory):
+        match = own.match(entry.name)
+        if match and match.group(1) != building and not match.group(2):
+            sets[match.group(1)] = entry.stat(follow_symlinks=False).st_mtime
+    keep = set(sorted(sets, key=lambda set_id: sets[set_id], reverse=True)[:MAX_SETS - 1]) | {building}
     for entry in os.scandir(directory):
         name = entry.name
-        stale_key = (CACHE_NAME.match(name) or VERIFIED_NAME.match(name)) and name.startswith(prefix) \
-            and not name.startswith(f"{prefix}{key}.")
+        match = own.match(name)
+        cache = CACHE_NAME.match(name) or VERIFIED_NAME.match(name)
+        stale_key = cache and name.startswith(prefix) and not match
+        stale_set = match and match.group(1) not in keep
         stale_temp = TEMP_NAME.match(name) and now - entry.stat(follow_symlinks=False).st_mtime > STALE_TEMP_SECONDS
-        if stale_key or stale_temp:
+        if stale_key or stale_set or stale_temp:
             safe_unlink(directory / name)
             logger.info("Rank checkpoint evicted %s", directory / name)
 
