@@ -302,3 +302,47 @@ def test_only_edits_to_functions_that_ran_or_their_constants_invalidate_a_checkp
     assert after(MODULE.replace("LIMIT = 4", "LIMIT = 5")) != digest
     assert after(MODULE.replace("[LIMIT, 2]", "[LIMIT, 3]")) != digest
     assert after(MODULE) == digest
+
+
+def written(key_dir: Path, state: dict[str, torch.Tensor]) -> Path:
+    path = key_dir / cache_name()
+    rank_checkpoint._write(path, state, {"schema": "test"})
+    return path
+
+
+def test_a_read_returns_every_entry_and_extra_across_runs_smaller_than_an_entry(key_dir, monkeypatch):
+    monkeypatch.setattr(rank_checkpoint, "STAGING_BYTES", 64)
+    generator = torch.Generator().manual_seed(0)
+    saved = {
+        "one": torch.randn(1, generator=generator),
+        "odd": torch.randint(0, 255, (63,), dtype=torch.uint8, generator=generator),
+        "exact": torch.randn(16, generator=generator),
+        "long": torch.randn(7, 13, generator=generator).half(),
+        "ints": torch.arange(50, dtype=torch.int64),
+        rank_checkpoint.EXTRA_PREFIX + "table": torch.arange(9, dtype=torch.int32),
+    }
+    path = written(key_dir, saved)
+    state = {name: torch.zeros_like(tensor) for name, tensor in saved.items()
+             if not name.startswith(rank_checkpoint.EXTRA_PREFIX)}
+    extras = rank_checkpoint._read(path, state)
+    for name, tensor in state.items():
+        assert torch.equal(tensor, saved[name]), name
+    assert torch.equal(extras["table"], saved[rank_checkpoint.EXTRA_PREFIX + "table"])
+
+
+def test_runs_join_contiguous_pieces_up_to_the_staging_size_and_split_at_gaps(monkeypatch):
+    monkeypatch.setattr(rank_checkpoint, "STAGING_BYTES", 10)
+    target = torch.zeros(40, dtype=torch.uint8)
+    pieces = [(0, 4, target[0:4]), (4, 6, target[4:10]), (10, 3, target[10:13]), (20, 2, target[13:15])]
+    runs = rank_checkpoint._runs(list(reversed(pieces)))
+    assert [(position, length, [(start, size) for start, size, _ in parts]) for position, length, parts in runs] == [
+        (0, 10, [(0, 4), (4, 6)]), (10, 3, [(0, 3)]), (20, 2, [(0, 2)])]
+
+
+def test_a_truncated_file_fails_the_read_instead_of_hanging(key_dir, monkeypatch):
+    monkeypatch.setattr(rank_checkpoint, "STAGING_BYTES", 64)
+    saved = {"a": torch.randn(100), "b": torch.randn(100)}
+    path = written(key_dir, saved)
+    os.truncate(path, path.stat().st_size - 300)
+    with pytest.raises(OSError, match="short read"):
+        rank_checkpoint._read(path, {name: torch.zeros_like(t) for name, t in saved.items()})

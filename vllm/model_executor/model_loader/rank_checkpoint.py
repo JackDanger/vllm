@@ -60,6 +60,7 @@ import itertools
 import json
 import marshal
 import os
+import queue
 import re
 import shutil
 import stat
@@ -1096,15 +1097,19 @@ def _write(path: Path, state: dict[str, torch.Tensor], metadata: dict[str, str])
 
 
 def _read(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Copies every entry into its parameter through one pinned staging buffer, dropping each chunk
-    from the page cache, and returns the model's extras as CPU tensors."""
+    """Copies every entry into its parameter and returns the model's extras as CPU tensors.
+
+    A reader thread fills two pinned staging buffers in turn with runs of the file of up to
+    `STAGING_BYTES` (neighbouring entries share one read) while this thread copies the previous run
+    into the parameters on a side stream, so the disk and the host-to-device copies overlap; each run
+    is dropped from the page cache once read. One synchronous buffer read 1.15 GB/s over four ranks
+    where the NVMe gives 4.4."""
     descriptor = os.open(path, os.O_RDONLY)
     try:
         header_length = struct.unpack("<Q", os.pread(descriptor, 8, 0))[0]
         header = json.loads(os.pread(descriptor, header_length, 8))
         base = 8 + header_length
-        staging = torch.empty(STAGING_BYTES, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
-        buffer = memoryview(staging.numpy())
+        pieces = []
         for name, tensor in state.items():
             begin, end = header[name]["data_offsets"]
             if not tensor.is_contiguous() or end - begin != tensor.numel() * tensor.element_size():
@@ -1112,11 +1117,9 @@ def _read(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]
             destination = tensor.reshape(-1).view(torch.uint8)
             for offset in range(0, end - begin, STAGING_BYTES):
                 size = min(STAGING_BYTES, end - begin - offset)
-                position = base + begin + offset
-                if os.preadv(descriptor, [buffer[:size]], position) != size:
-                    raise OSError(f"short read of {name} from {path}")
-                destination[offset:offset + size].copy_(staging[:size])
-                os.posix_fadvise(descriptor, position, size, os.POSIX_FADV_DONTNEED)
+                pieces.append((base + begin + offset, size, destination[offset:offset + size]))
+        os.posix_fadvise(descriptor, base, 0, os.POSIX_FADV_SEQUENTIAL)
+        _stream_runs(descriptor, _runs(pieces))
         extras = {}
         for name, entry in header.items():
             if name.startswith(EXTRA_PREFIX):
@@ -1127,6 +1130,75 @@ def _read(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]
         return extras
     finally:
         os.close(descriptor)
+
+
+def _runs(pieces: list[tuple[int, int, torch.Tensor]]) -> list[tuple[int, int, list[tuple[int, int, torch.Tensor]]]]:
+    """Pieces `(file position, size, destination)` grouped into contiguous file runs of at most
+    `STAGING_BYTES`: `(position, length, [(offset in the run, size, destination)])`."""
+    runs: list[tuple[int, int, list[tuple[int, int, torch.Tensor]]]] = []
+    for position, size, destination in sorted(pieces, key=lambda piece: piece[0]):
+        if runs and runs[-1][0] + runs[-1][1] == position and runs[-1][1] + size <= STAGING_BYTES:
+            start, length, parts = runs[-1]
+            parts.append((length, size, destination))
+            runs[-1] = (start, length + size, parts)
+        else:
+            runs.append((position, size, [(0, size, destination)]))
+    return runs
+
+
+def _stream_runs(descriptor: int, runs: list[tuple[int, int, list[tuple[int, int, torch.Tensor]]]]) -> None:
+    """Reads `runs` on a thread into two staging buffers and copies each into its destinations here."""
+    pinned = torch.cuda.is_available()
+    staging = [torch.empty(STAGING_BYTES, dtype=torch.uint8, pin_memory=pinned) for _ in range(2)]
+    views = [memoryview(buffer.numpy()) for buffer in staging]
+    free: queue.Queue = queue.Queue()
+    filled: queue.Queue = queue.Queue()
+    for slot in range(len(staging)):
+        free.put((slot, None))
+    stop = threading.Event()
+    failure: list[BaseException] = []
+
+    def reader() -> None:
+        try:
+            for index, (position, length, _) in enumerate(runs):
+                slot, copied = free.get()
+                if stop.is_set():
+                    return
+                if copied is not None:
+                    copied.synchronize()
+                if os.preadv(descriptor, [views[slot][:length]], position) != length:
+                    raise OSError(f"short read of {length} bytes at {position}")
+                filled.put((index, slot))
+        except BaseException as error:
+            failure.append(error)
+        finally:
+            filled.put(None)
+
+    thread = threading.Thread(target=reader, name="rank-checkpoint-reader", daemon=True)
+    thread.start()
+    stream = torch.cuda.Stream() if pinned else None
+    try:
+        while (item := filled.get()) is not None:
+            index, slot = item
+            position, length, parts = runs[index]
+            with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+                for start, size, destination in parts:
+                    destination.copy_(staging[slot][start:start + size], non_blocking=True)
+            copied = None
+            if stream is not None:
+                copied = torch.cuda.Event()
+                copied.record(stream)
+            free.put((slot, copied))
+            os.posix_fadvise(descriptor, position, length, os.POSIX_FADV_DONTNEED)
+    finally:
+        stop.set()
+        for slot in range(len(staging)):
+            free.put((slot, None))
+        thread.join()
+        if stream is not None:
+            stream.synchronize()
+    if failure:
+        raise failure[0]
 
 
 def _peak_rss_gib() -> float:
