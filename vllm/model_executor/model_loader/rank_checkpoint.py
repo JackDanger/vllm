@@ -11,16 +11,24 @@ while all of this still matches; anything else loads normally and rebuilds it:
   directory (config, index, every shard's size, inode, ctime and header), the model, load,
   parallel and cache configuration minus the fields in `RUNTIME_FIELDS`, the loader, and the
   versions of the packages in `PACKAGES`;
-- its metadata: the parameter schema, a digest of every function that ran during model init and
-  `load_weights` (its bytecode and the plain module constants it names, so edits to other functions in the same
-  file, such as a forward or post-processing, keep the file; except this module, whose file layout
-  `FORMAT_VERSION` covers, and vllm/envs.py, whose values are checked below), and the value of every `VLLM_` setting read during them and of any variable
-  naming a path under /models, with that path's file tree (`weight_env`).
+- its metadata: the parameter schema, a digest of the code that produces the saved bytes (its bytecode and
+  the plain module constants it names, so edits to other functions in the same file, such as a forward or
+  post-processing, keep the file): every function that ran during `load_weights`, and of model init only the
+  functions whose qualified name names weights, loaders or mappings (`WEIGHT_CODE`: `create_weights`,
+  `weight_loader`, `init_weight_loading`, a `WeightsMapper`, an expert params mapping). Other init code (module
+  `__init__` bodies, cache and helper construction) is left out: a parameter it shapes differently changes the
+  schema, and a member it sets differently that the build recorded refuses the read (see Proof). Files built
+  before this narrowing recorded all of init in one map; of those, only the functions that are not `__init__`
+  bodies or that match `WEIGHT_CODE` are compared. This module, whose file layout `FORMAT_VERSION` covers, and
+  vllm/envs.py, whose values are checked below, are never keyed. Also the value of every `VLLM_` setting read
+  during init and `load_weights` and of any variable naming a path under /models, with that path's file tree
+  (`weight_env`).
 Every rank must have a valid file for any rank to use its own, so ranks never diverge.
 
 Proof: a building start stores a fingerprint of every module's state after `load_weights`
 (parameters, all buffers, tensor and plain attributes, nested containers, which tensors alias
-which). The first start that reads the file recomputes it; a match writes `<file>.verified`, and a
+which). The first start that reads the file recomputes it for the members the build recorded (members a newer
+init adds are not the file's to prove); a match writes `<file>.verified`, and a
 mismatch writes `<name>.refused` naming the module members that differ, deletes the rank files and fails
 the start, after which this model and key always load normally. To retry after a fix, delete the
 `.refused` file. State `load_weights` sets outside parameters and buffers is the model's to declare:
@@ -74,6 +82,9 @@ DISABLED = "DISABLED"
 LOCK = ".lock"
 EXTRA_PREFIX = "__extra__."
 ENV_FINGERPRINT = "VLLM_WEIGHT_FINGERPRINT"
+_MODULE_FILES: dict[str, types.ModuleType] = {}
+CODE_SCOPE = "vllm-tree:load_weights+weight-init:constants"
+WEIGHT_CODE = re.compile(r"weight|loader|mapping|mapper", re.IGNORECASE)
 STALE_TEMP_SECONDS = 4 * 3600
 LOCK_DEADLINE_SECONDS = 15 * 60
 DISK_HEADROOM = 1.10
@@ -94,6 +105,7 @@ RUNTIME_ENV = re.compile(r"PORT|_IP$|ADDR|MASTER|FINGERPRINT|USAGE_STATS|MULTIPR
 SELF = str(Path(__file__).resolve())
 ENV_REGISTRY = str(Path(__file__).resolve().parents[2] / "envs.py")
 UNCHECKED_SOURCES = frozenset({SELF, ENV_REGISTRY})
+VLLM_TREE = str(Path(__file__).resolve().parents[2]) + os.sep
 SOURCE_ROOTS = tuple(
     {str(Path(__file__).resolve().parents[2])}
     | {sysconfig.get_paths()[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")}
@@ -259,18 +271,10 @@ class Plan:
         metadata = _metadata(self.path)
         if metadata is None:
             return False
-        if "code" in metadata:
-            for key, digest in json.loads(metadata["code"]).items():
-                if _current_code_digest(key, digest) != digest:
-                    logger.info("Rank checkpoint %s predates a change to %s", self.path, key)
-                    return False
-        else:
-            for source, digest in json.loads(metadata["files"]).items():
-                if source in UNCHECKED_SOURCES:
-                    continue
-                if not os.path.isfile(source) or _file_digest(source) != digest:
-                    logger.info("Rank checkpoint %s predates a change to %s", self.path, source)
-                    return False
+        stale = _stale_code(metadata)
+        if stale:
+            logger.info("Rank checkpoint %s predates a change to %s", self.path, stale[0])
+            return False
         for name, digest in json.loads(metadata["env"]).items():
             if weight_env(name) and _env_digest(name) != digest:
                 logger.info("Rank checkpoint %s was built with another value of %s", self.path, name)
@@ -295,8 +299,9 @@ class Plan:
         with recording(True) as during:
             load_weights()
         try:
-            self._build(model, state, schema,
-                        Recording(init.files | during.files, init.env | during.env, init.code | during.code))
+            self._build(model, state, schema, Recording(
+                init.files | during.files, init.env | during.env,
+                during.code | {code for code in init.code if _weight_code(code.co_qualname)}))
         except OSError as error:
             logger.warning("Rank checkpoint %s not saved: %s", self.path, error)
 
@@ -315,8 +320,7 @@ class Plan:
         differing: list[str] = []
         if not already:
             actual = _fingerprint(model)
-            differing = sorted(name for name in expected.keys() | actual.keys()
-                               if expected.get(name) != actual.get(name))
+            differing = sorted(name for name in expected if expected[name] != actual.get(name))
             if differing:
                 _write_json(self.refused(self.rank), {
                     "model_class": type(model).__name__, "rank": self.rank, "key": self.key,
@@ -353,6 +357,7 @@ class Plan:
         metadata = {
             "schema": schema,
             "code": json.dumps(_code_digests(record.code), sort_keys=True),
+            "code_scope": CODE_SCOPE,
             "env": json.dumps({name: _env_digest(name) for name in sorted(record.env) if weight_env(name)},
                               sort_keys=True),
             "fingerprint": json.dumps(_fingerprint(model), sort_keys=True),
@@ -485,17 +490,53 @@ def _code_digests(codes: set[types.CodeType]) -> dict[str, str]:
     digests = {}
     for code in codes:
         path = code.co_filename
-        if code.co_qualname == "<module>" or not path.startswith(SOURCE_ROOTS) or path in UNCHECKED_SOURCES \
+        if code.co_qualname == "<module>" or not path.startswith(VLLM_TREE) or path in UNCHECKED_SOURCES \
                 or not os.path.isfile(path):
             continue
         key = f"{path}::{code.co_qualname}"
         module = _module_of(path)
         current = _lookup(module, code.co_qualname) if module is not None else None
-        digests[key] = _code_digest(code, vars(module)) if current is code else "file:" + _file_digest(path)
+        digests[key] = (_code_digest(code, vars(module), CODE_SCOPE) if current is code
+                        else "file:" + _file_digest(path))
     return digests
 
 
-def _current_code_digest(key: str, recorded: str) -> str | None:
+def _weight_code(qualname: str) -> bool:
+    """Whether an init-time function can decide what the saved bytes are, by its qualified name."""
+    return any(WEIGHT_CODE.search(part) for part in qualname.split(".") if not part.startswith("<"))
+
+
+def _keyed(key: str, scope: str | None) -> bool:
+    """Whether a recorded function is compared: all of a narrowed file's records; of a file that recorded
+    all of init and every source root, those in the vLLM tree that are not an `__init__` body (or code nested
+    in one) unless they match `WEIGHT_CODE`. Standard library and site-packages functions are never compared:
+    their module globals change per process (`logging._startTime`), and `PACKAGES` versions are in the name."""
+    path, qualname = key.split("::", 1)
+    if not path.startswith(VLLM_TREE):
+        return False
+    if scope == CODE_SCOPE:
+        return True
+    return _weight_code(qualname) or "__init__" not in qualname.split(".")
+
+
+def _stale_code(metadata: dict[str, str]) -> list[str]:
+    """The recorded functions or files (file-level metadata) whose code changed since the build."""
+    if "code" in metadata:
+        scope = metadata.get("code_scope")
+        return sorted(key for key, digest in json.loads(metadata["code"]).items()
+                      if _keyed(key, scope) and not _code_matches(key, digest, scope))
+    return sorted(source for source, digest in json.loads(metadata["files"]).items()
+                  if source not in UNCHECKED_SOURCES
+                  and (not os.path.isfile(source) or _file_digest(source) != digest))
+
+
+def _code_matches(key: str, recorded: str, scope: str | None) -> bool:
+    if _current_code_digest(key, recorded, scope) == recorded:
+        return True
+    return scope != CODE_SCOPE and _current_code_digest(key, recorded, scope, skip_none=True) == recorded
+
+
+def _current_code_digest(key: str, recorded: str, scope: str | None = None, skip_none: bool = False) -> str | None:
     path, qualname = key.split("::", 1)
     if path in UNCHECKED_SOURCES:
         return recorded
@@ -505,15 +546,21 @@ def _current_code_digest(key: str, recorded: str) -> str | None:
         return "file:" + _file_digest(path)
     module = _module_of(path)
     code = _lookup(module, qualname) if module is not None else None
-    return _code_digest(code, vars(module)) if code is not None else None
+    return _code_digest(code, vars(module), scope, skip_none) if code is not None else None
 
 
 def _module_of(path: str) -> types.ModuleType | None:
     real = os.path.realpath(path)
-    for module in list(sys.modules.values()):
-        file = getattr(module, "__file__", None)
-        if file and os.path.realpath(file) == real:
-            return module
+    module = _MODULE_FILES.get(real)
+    if module is None or sys.modules.get(module.__name__) is not module:
+        _MODULE_FILES.clear()
+        for loaded in list(sys.modules.values()):
+            file = getattr(loaded, "__file__", None)
+            if file:
+                _MODULE_FILES[os.path.realpath(file)] = loaded
+        module = _MODULE_FILES.get(real)
+    if module is not None:
+        return module
     for root in sorted(SOURCE_ROOTS, key=len, reverse=True):
         base = os.path.dirname(root) if root == SOURCE_ROOTS[0] or os.path.basename(root) == "vllm" else root
         if real.startswith(os.path.realpath(base) + os.sep):
@@ -558,13 +605,27 @@ def _plain(value) -> bool:
     return isinstance(value, (tuple, frozenset)) and all(_plain(item) for item in value)
 
 
-def _code_digest(code: types.CodeType, module_globals: dict) -> str:
+def _code_digest(code: types.CodeType, module_globals: dict, scope: str | None = None,
+                 skip_none: bool = False) -> str:
+    """Bytecode without line numbers, plus the plain module globals it names. In `CODE_SCOPE` files only
+    constants: UPPER_CASE names whose value is plain and not None, since a lower-case global can change per
+    process and an unset singleton (`_TP`) is None before distributed init but an object at load time. Files
+    built before that named every plain global and are compared the way they were built (`skip_none` drops
+    the globals that are None now, for a check that runs before distributed init)."""
     digest = hashlib.sha256(marshal.dumps(_normalized(code)))
     for name in sorted(_names(code)):
+        if scope == CODE_SCOPE and not _constant_name(name):
+            continue
         value = module_globals.get(name)
+        if (scope == CODE_SCOPE or skip_none) and value is None:
+            continue
         if name in module_globals and _plain(value):
             digest.update(f"{name}={value!r}".encode())
     return digest.hexdigest()[:16]
+
+
+def _constant_name(name: str) -> bool:
+    return name == name.upper() and any(character.isalpha() for character in name)
 
 
 def _source_digests(files: set[str]) -> dict[str, str]:
