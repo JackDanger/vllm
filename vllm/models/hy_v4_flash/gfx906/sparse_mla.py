@@ -560,7 +560,8 @@ def contiguous_mla(
     launch: ContiguousLaunch | None = None,
 ) -> torch.Tensor:
     """`sparse_mla` for rows whose selections are contiguous runs ending at their
-    own position (window or all-causal), as at prefill.
+    own position (window or all-causal), as at prefill; on `sparse_mla_prefill`'s
+    v_dot2 kernel, row by row, when it applies and no `launch` is given.
 
     Args:
         positions: `[T]` logical position of each row.
@@ -570,6 +571,8 @@ def contiguous_mla(
     num_tokens, heads, width = q.shape
     if out is None:
         out = q.new_empty((num_tokens, heads, lora))
+    if launch is None and prefill_applies(q, cache, out, lora):
+        return sparse_mla_prefill(q, cache, indices, counts, sinks, scale, out)
     launch = launch or CONTIGUOUS_LAUNCH
     block_h = min(launch.block_h, triton.next_power_of_2(heads))
     programs_per_rows = triton.cdiv(heads, block_h) * (lora // launch.block_l)
