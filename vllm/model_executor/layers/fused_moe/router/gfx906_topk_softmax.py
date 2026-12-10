@@ -102,11 +102,12 @@ def _router_gemv_kernel(x_ptr, w_ptr, out_ptr, rows, K, stride_x, stride_w, stri
     tl.store(out_ptr + tokens[:, None] * stride_out + outputs[None, :], acc, mask=tokens[:, None] < rows)
 
 
-ROUTER_GEMV_MAX_ROWS = 4
+ROUTER_GEMV_MAX_ROWS = 16
+ROUTER_ROCBLAS_MIN_ROWS = 512
 
 
 def router_gemv_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    return (x.dim() == 2 and x.size(0) <= ROUTER_GEMV_MAX_ROWS and x.dtype == torch.float16
+    return (x.dim() == 2 and x.size(0) < ROUTER_ROCBLAS_MIN_ROWS and x.dtype == torch.float16
             and weight.dtype == torch.float32 and weight.is_contiguous() and x.stride(1) == 1
             and weight.size(1) % 1024 == 0)
 
@@ -119,10 +120,12 @@ def router_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = torch.empty((rows, weight.size(0)), dtype=torch.float32, device=x.device)
     if rows == 0:
         return out
-    _router_gemv_kernel[(weight.size(0),)](
-        x, weight, out, rows, k, x.stride(0), weight.stride(0), out.stride(0),
-        ROWS=triton.next_power_of_2(rows), BLOCK_N=1, BLOCK_K=1024, num_warps=2 if rows == 1 else 1,
-    )
+    for begin in range(0, rows, ROUTER_GEMV_MAX_ROWS):
+        part = min(ROUTER_GEMV_MAX_ROWS, rows - begin)
+        _router_gemv_kernel[(weight.size(0),)](
+            x[begin:], weight, out[begin:], part, k, x.stride(0), weight.stride(0), out.stride(0),
+            ROWS=triton.next_power_of_2(part), BLOCK_N=1, BLOCK_K=1024, num_warps=2 if part == 1 else 1,
+        )
     return out
 
 

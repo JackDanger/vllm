@@ -15,6 +15,20 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from .ihc_kernels import ihc_post, ihc_pre, post_partials_apply
 
 
+HEAD_ROWS_PER_CHUNK = 256
+
+
+def fixed_order_projection(flat: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """`flat @ weight.T` for a few output columns, summed in the same order on every call: rocBLAS's fp32
+    GEMM picks solutions whose sums differ between identical calls at 1-1024 rows on gfx906, which flips greedy
+    tokens. Chunks of rows bound the `[rows, columns, K]` product."""
+    out = flat.new_empty((flat.shape[0], weight.shape[0]))
+    for begin in range(0, flat.shape[0], HEAD_ROWS_PER_CHUNK):
+        rows = flat[begin:begin + HEAD_ROWS_PER_CHUNK]
+        torch.sum(rows[:, None, :] * weight[None], dim=-1, out=out[begin:begin + HEAD_ROWS_PER_CHUNK])
+    return out
+
+
 class HCPre(nn.Module):
     def __init__(self, config, prefix: str):
         super().__init__()
@@ -123,6 +137,6 @@ class HCHead(nn.Module):
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         flat = streams.flatten(1)
         rsqrt = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = torch.nn.functional.linear(flat, self.hc_head_fn.weight) * rsqrt
+        mixes = fixed_order_projection(flat, self.hc_head_fn.weight) * rsqrt
         pre = torch.sigmoid(mixes * self.hc_head_scale + self.hc_head_base) + self.hc_eps
         return torch.einsum("th,thd->td", pre, streams)
