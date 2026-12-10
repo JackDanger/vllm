@@ -340,8 +340,8 @@ TILED: dict[tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int]]
 
 DEFAULT_SHAPE = (2, 8, 64, 1, 1, 1, 2)
 
-EXPERT_TILE: dict[tuple[int, int], tuple[tuple[int, int], tuple[int, int]]] = {
-    (1536, 768): ((1, 1), (1, 1)),
+EXPERT_TILE: dict[tuple[int, int], tuple[tuple[int, int, int], tuple[int, int, int]]] = {
+    (1536, 768): ((1, 1, 0), (1, 1, 0)),
 }
 
 
@@ -391,7 +391,7 @@ def stage_tile_activations(x: torch.Tensor, sorted_ids: torch.Tensor, padded: to
 
 def launch_expert_tile(x_tiles, w, scale, zero, topk_weights, sorted_ids, expert_ids, padded, num_pairs, out,
                        n, gate_up, shape, clamp_limit):
-    tn, num_warps = shape
+    tn, num_warps, waves_per_eu = shape
     block_n = tn * 64 * num_warps
     assert n % block_n == 0, (n, block_n)
     z = zero if zero is not None else w
@@ -402,7 +402,7 @@ def launch_expert_tile(x_tiles, w, scale, zero, topk_weights, sorted_ids, expert
         z.stride(0), z.stride(1) if zero is not None else 0, out.stride(0) if not gate_up else 0,
         GATE_UP=gate_up, HAS_ZP=zero is not None, CLAMP=clamp_limit is not None,
         LIMIT=float(clamp_limit) if clamp_limit is not None else 0.0, TN=tn, T=TILE_TOKENS,
-        num_warps=num_warps,
+        num_warps=num_warps, waves_per_eu=waves_per_eu,
     )
 
 
@@ -460,7 +460,7 @@ def prefill_experts(
     shapes: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     out: torch.Tensor | None = None,
     clamp_limit: float | None = None,
-    tile_shapes: tuple[tuple[int, int], tuple[int, int]] | None = None,
+    tile_shapes: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
 ) -> torch.Tensor:
     m, hidden = hidden_states.shape
     tile_shapes = tile_shapes or (None if shapes else EXPERT_TILE.get((hidden, w1.size(1))))
