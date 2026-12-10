@@ -15,6 +15,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from .sparse_mla_prefill import prefill_applies, sparse_mla_prefill
+
 
 @triton.jit
 def _write_latent_rows_kernel(
@@ -323,7 +325,7 @@ def sparse_mla(
     Batches of at most `DECODE_SPLIT_TOKENS` rows split each row's slots into
     slices run in parallel and merged afterwards (`launch`, default
     `DECODE_LAUNCH`); larger batches have enough rows to fill the GPU one
-    program per row.
+    program per row, on `sparse_mla_prefill`'s v_dot2 kernel when it applies.
 
     Args:
         q: `[T, H, lora + rope]` absorbed queries (latent part, then rope part).
@@ -347,6 +349,8 @@ def sparse_mla(
         out = q.new_empty((num_tokens, heads, lora))
     if num_tokens == 0:
         return out
+    if num_tokens > DECODE_SPLIT_TOKENS and launch is None and prefill_applies(q, cache, out, lora):
+        return sparse_mla_prefill(q, cache, indices, counts, sinks, scale, out)
     width_k = indices.shape[1]
     block_h = 16
     splits, block_n, block_l, num_warps, num_stages = 1, PREFILL_BLOCK_N, lora, 4, 1
