@@ -50,6 +50,7 @@ from .moe import HYV4FlashFeedForward, HYV4FlashMoE
 logger = init_logger(__name__)
 
 PREFILL_DBO_MIN_TOKENS = 512
+COMM_STREAM_PRIORITY = -1
 
 
 def _normed(x: torch.Tensor, norm: RMSNorm | None) -> torch.Tensor:
@@ -64,6 +65,16 @@ def normalize_config(config):
     config.num_shared_experts = config.n_shared_experts
     config.route_norm = config.norm_topk_prob
     return config
+
+
+def _prefill_comm_stream() -> torch.cuda.Stream | None:
+    """The stream a split prefill's collectives run on with HY4_PREFILL_DBO=1, taken at model init from the
+    high-priority pool, which no other vLLM stream draws from: a stream taken from the shared pool at the first
+    split prefill lands on whichever pool stream (and hardware queue) the loader and runner streams before it
+    leave next, and best-3's 8K prefill ran 17% slower while the rank checkpoint took one more there."""
+    if os.environ.get("HY4_PREFILL_DBO") != "1" or not torch.cuda.is_available():
+        return None
+    return torch.cuda.Stream(priority=COMM_STREAM_PRIORITY)
 
 
 class HYV4FlashGfx906DecoderLayer(nn.Module):
@@ -126,7 +137,7 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
             layer_id - 1: index for index, layer_id in enumerate(config.engram_layer_ids or ())
         }
         self.captures_routed_experts = bool(vllm_config.model_config.enable_return_routed_experts)
-        self._comm_stream: torch.cuda.Stream | None = None
+        self._comm_stream = _prefill_comm_stream()
         self._expert_mapping = fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="gate_proj",
@@ -200,8 +211,6 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         split = self._prefill_split(hidden.shape[0])
         if split is None:
             return run_single(self._steps(hidden, positions, hashes))
-        if self._comm_stream is None:
-            self._comm_stream = torch.cuda.Stream()
         first, second = run_halves(
             self._steps(hidden[:split], positions[:split], None if hashes is None else hashes[:, :split]),
             self._steps(hidden[split:], positions[split:], None if hashes is None else hashes[:, split:]),
@@ -227,10 +236,11 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
     def _prefill_split(self, num_tokens: int) -> int | None:
         """Where to split this step's rows into two halves whose collectives overlap each other's
         compute (`microbatch.run_halves`), or None to run it unsplit: only an eager, untraced,
-        non-uniform step of at least PREFILL_DBO_MIN_TOKENS rows, with HY4_PREFILL_DBO=1, at TP > 1,
+        non-uniform step of at least PREFILL_DBO_MIN_TOKENS rows, with HY4_PREFILL_DBO=1 (a communication
+        stream), at TP > 1,
         with nothing else in the forward issuing collectives (routed-experts capture, MoE tripwire)."""
         if (
-            os.environ.get("HY4_PREFILL_DBO") != "1"
+            self._comm_stream is None
             or num_tokens < PREFILL_DBO_MIN_TOKENS
             or get_tensor_model_parallel_world_size() == 1
             or trace.DIRECTORY
