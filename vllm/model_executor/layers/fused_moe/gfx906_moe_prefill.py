@@ -19,7 +19,8 @@ pointer so that they arrive by scalar loads and enter `v_dot2_f32_f16` as its SG
 and 3/7 of a word are read in place as 1024 + 16 n, which saves the shift; the factor 16 survives the
 exact zero-point subtraction and the scale multiply, and the staged activation pairs at those positions
 are divided by 16 to cancel it, exact unless that makes them subnormal. A tile with at most half its
-rows live runs at half width. The gate-up GEMM keeps a gate row and its up row in the same lane and
+rows live runs at half width. Below `EXPERT_TILE_MIN_TOKENS` tokens per expert most tiles are
+half empty and the register-tiled kernel is faster. The gate-up GEMM keeps a gate row and its up row in the same lane and
 applies the SwiGLU as it stores, writing the activation already staged for the down GEMM, whose
 epilogue applies the routed weight and scatters by pair.
 """
@@ -194,14 +195,15 @@ def _group_weights(w32, w_off, s16, s_off, z8, z_off, z_shift, g, HAS_ZP: gl.con
 
 
 @gluon.jit
-def _accumulate_word(acc, word, x_words, x_off, zero_even, zero_odd, scale_pair, low, high, magic):
+def _accumulate_word(acc, word, x_words, x_off, zero_even, zero_odd, scale_pair, low, high, magic,
+                     T: gl.constexpr):
     shifted = word >> 8
     for j in gl.static_range(4):
         source = word if j < 2 else shifted
         mask = low if j % 2 == 0 else high
         zero = zero_even if j % 2 == 0 else zero_odd
         d = _dequant_masked(source, mask, magic, zero, scale_pair)
-        x = gl.load(x_words + x_off + j * acc.shape[1])
+        x = gl.load(x_words + x_off + j * T)
         acc = _dot2_uniform(gl.expand_dims(d, 1), gl.expand_dims(x, 0), acc)
     return acc
 
@@ -253,10 +255,10 @@ def _expert_tile(x_ptr, w_ptr, s_ptr, z_ptr, sorted_ptr, tw_ptr, y_ptr, tile, ex
         for u in gl.static_range(WORDS_PER_GROUP):
             x_off = (g * PAIRS_PER_GROUP + u * 4) * T + t
             acc = _accumulate_word(acc, words[u], x_words, x_off, zero_even, zero_odd, scale_pair, low, high,
-                                   magic)
+                                   magic, T)
             if GATE_UP:
                 acc_up = _accumulate_word(acc_up, words_up[u], x_words, x_off, zero_even_up, zero_odd_up,
-                                          scale_up, low, high, magic)
+                                          scale_up, low, high, magic, T)
 
     if GATE_UP:
         gate = acc.to(gl.float16).to(gl.float32)
@@ -341,8 +343,9 @@ TILED: dict[tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int]]
 DEFAULT_SHAPE = (2, 8, 64, 1, 1, 1, 2)
 
 EXPERT_TILE: dict[tuple[int, int], tuple[tuple[int, int, int], tuple[int, int, int]]] = {
-    (1536, 768): ((1, 1, 0), (1, 1, 0)),
+    (1536, 768): ((1, 1, 0), (1, 1, 4)),
 }
+EXPERT_TILE_MIN_TOKENS = 32
 
 
 def reorder_pairs(x: torch.Tensor) -> torch.Tensor:
@@ -463,7 +466,8 @@ def prefill_experts(
     tile_shapes: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
 ) -> torch.Tensor:
     m, hidden = hidden_states.shape
-    tile_shapes = tile_shapes or (None if shapes else EXPERT_TILE.get((hidden, w1.size(1))))
+    if tile_shapes is None and not shapes and m * topk_ids.size(1) >= EXPERT_TILE_MIN_TOKENS * w1.size(0):
+        tile_shapes = EXPERT_TILE.get((hidden, w1.size(1)))
     if tile_shapes:
         logger.info_once("gfx906 fast path: expert-tile int4 MoE experts at prefill")
         return expert_tile_experts(hidden_states, w1, w2, w1_scale, w2_scale, w1_zp, w2_zp, topk_weights,
