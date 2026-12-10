@@ -174,12 +174,6 @@ def recording(active: bool) -> Iterator[Recording]:
     if not active:
         yield record
         return
-
-    def profile(frame, event, arg):
-        if event == "call":
-            record.files.add(frame.f_code.co_filename)
-            record.code.add(frame.f_code)
-
     original = os._Environ.__getitem__
 
     def getitem(self, key):
@@ -188,12 +182,60 @@ def recording(active: bool) -> Iterator[Recording]:
         return original(self, key)
 
     os._Environ.__getitem__ = getitem
+    try:
+        with _recording_code(record):
+            yield record
+    finally:
+        os._Environ.__getitem__ = original
+
+
+@contextlib.contextmanager
+def _recording_code(record: Recording) -> Iterator[None]:
+    """Adds every code object that starts or resumes to `record`.
+
+    `sys.monitoring` reports each code object once and then stops reporting it, where a profile function ran
+    on every Python call of model init and `load_weights` (~70 s more per rank on a building start of Hy4);
+    the profile function remains for when another tool holds the profiler slot."""
+    monitoring = sys.monitoring
+    tool = monitoring.PROFILER_ID
+    try:
+        monitoring.use_tool_id(tool, "vllm-rank-checkpoint")
+    except ValueError:
+        with _profiling_code(record):
+            yield
+        return
+    starts = (monitoring.events.PY_START, monitoring.events.PY_RESUME)
+
+    def seen(code: types.CodeType, offset: int):
+        record.files.add(code.co_filename)
+        record.code.add(code)
+        return monitoring.DISABLE
+
+    try:
+        for event in starts:
+            monitoring.register_callback(tool, event, seen)
+        monitoring.set_events(tool, starts[0] | starts[1])
+        yield
+    finally:
+        monitoring.set_events(tool, 0)
+        for event in starts:
+            monitoring.register_callback(tool, event, None)
+        monitoring.restart_events()
+        monitoring.free_tool_id(tool)
+
+
+@contextlib.contextmanager
+def _profiling_code(record: Recording) -> Iterator[None]:
+    def profile(frame, event, arg):
+        if event == "call":
+            record.files.add(frame.f_code.co_filename)
+            record.code.add(frame.f_code)
+
     threading.setprofile_all_threads(profile)
     try:
-        yield record
+        yield
     finally:
         threading.setprofile_all_threads(None)
-        os._Environ.__getitem__ = original
 
 
 def plan(loader, vllm_config, model_config) -> "Plan | None":
