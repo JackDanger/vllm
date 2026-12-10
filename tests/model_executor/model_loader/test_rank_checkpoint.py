@@ -254,8 +254,9 @@ def test_only_vllm_settings_and_model_paths_can_invalidate_a_checkpoint(root, mo
     assert not rank_checkpoint.weight_env("PATH") and not rank_checkpoint.weight_env("VLLM_NO_USAGE_STATS")
 
 
-def test_the_checkpoint_module_itself_never_invalidates_a_checkpoint():
-    assert rank_checkpoint.SELF not in rank_checkpoint._source_digests({rank_checkpoint.SELF, __file__})
+def test_the_checkpoint_module_and_the_env_registry_never_invalidate_a_checkpoint():
+    sources = {rank_checkpoint.SELF, rank_checkpoint.ENV_REGISTRY, __file__}
+    assert not set(rank_checkpoint._source_digests(sources)) & rank_checkpoint.UNCHECKED_SOURCES
 
 
 def test_a_runtime_setting_held_in_a_module_does_not_refuse_a_read():
