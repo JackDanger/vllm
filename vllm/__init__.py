@@ -8,6 +8,10 @@ from .version import __version__, __version_tuple__  # isort:skip
 
 import typing
 
+from .package_index_cache import install as _cache_package_index
+
+_cache_package_index()
+
 # The environment variables override should be imported before any other
 # modules to ensure that the environment variables are set before any
 # other modules are imported.
