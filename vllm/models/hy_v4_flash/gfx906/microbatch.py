@@ -18,7 +18,8 @@ advances (`metadata_rows`, set and reset here, never inside a generator, whose c
 While the halves run, a collective issued anywhere but here raises instead of deadlocking.
 """
 
-from collections.abc import Callable, Generator
+import time
+from collections.abc import Callable, Generator, Sequence
 from typing import Any
 
 import torch
@@ -29,6 +30,67 @@ from .cache import metadata_rows
 
 Collective = tuple[str, Any, torch.Tensor]
 Forward = Generator[Collective, torch.Tensor, Any]
+
+DBO_MIN_HIDDEN = 0.5
+OVERLAP_TRIALS = 3
+
+
+def hidden_fraction(collective_s: float, compute_s: float, together_s: float) -> float:
+    """The share of the shorter of a collective and a computation that ran beside the other: 1 when issuing
+    both together took no longer than the longer one alone, 0 when it took their sum."""
+    shorter = min(collective_s, compute_s)
+    if shorter <= 0:
+        return 0.0
+    return max(0.0, min(1.0, (collective_s + compute_s - together_s) / shorter))
+
+
+def overlap_verdict(fractions: Sequence[float], minimum: float = DBO_MIN_HIDDEN) -> tuple[bool, float]:
+    """Whether every rank hid at least `minimum` of its collective, and the worst rank's share."""
+    worst = min(fractions)
+    return worst >= minimum, worst
+
+
+def measure_overlap(comm: torch.cuda.Stream, rows: int, width: int, dtype: torch.dtype) -> list[float]:
+    """Every rank's hidden share of a `rows` x `width` all-reduce issued on `comm` as `run_halves` issues it,
+    beside GEMMs on the current stream sized to last about as long: each timed alone and both together, best
+    of `OVERLAP_TRIALS`, every rank starting each trial with the collective together. Every rank must call it
+    at the same step."""
+    group = get_tp_group()
+    main = torch.cuda.current_stream()
+    payload = torch.zeros(rows, width, dtype=dtype, device=main.device)
+    left = torch.randn(rows, width, dtype=dtype, device=main.device)
+    right = torch.randn(width, width, dtype=dtype, device=main.device)
+    flag = torch.zeros(1, dtype=torch.float32, device=main.device)
+
+    def collective() -> None:
+        comm.wait_stream(main)
+        with torch.cuda.stream(comm):
+            group.all_reduce(payload)
+
+    def compute(count: int) -> None:
+        for _ in range(count):
+            torch.mm(left, right)
+
+    def timed(work: Callable[[], None], aligned: bool) -> float:
+        best = float("inf")
+        for _ in range(OVERLAP_TRIALS):
+            if aligned:
+                group.all_reduce(flag)
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            work()
+            torch.cuda.synchronize()
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    collective()
+    compute(1)
+    reduce_s = timed(collective, aligned=True)
+    count = max(1, round(reduce_s / timed(lambda: compute(1), aligned=False)))
+    compute_s = timed(lambda: compute(count), aligned=False)
+    both_s = timed(lambda: (collective(), compute(count)), aligned=True)
+    share = torch.tensor([hidden_fraction(reduce_s, compute_s, both_s)], dtype=torch.float32, device=main.device)
+    return group.all_gather(share, 0).tolist()
 
 
 def issue(kind: str, tensor: torch.Tensor, all_reduce: Callable, all_gather: Callable) -> torch.Tensor:

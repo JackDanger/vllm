@@ -44,7 +44,7 @@ from . import trace
 from .attention import HYV4FlashGfx906Attention
 from .engram import Gfx906FlashEngram
 from .hc import HCHead, HCLayer
-from .microbatch import run_halves, run_single
+from .microbatch import measure_overlap, overlap_verdict, run_halves, run_single
 from .moe import HYV4FlashFeedForward, HYV4FlashMoE
 
 logger = init_logger(__name__)
@@ -138,6 +138,7 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         }
         self.captures_routed_experts = bool(vllm_config.model_config.enable_return_routed_experts)
         self._comm_stream = _prefill_comm_stream()
+        self._overlap_confirmed = False
         self._expert_mapping = fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="gate_proj",
@@ -209,6 +210,9 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
                 hashes,
             )
         split = self._prefill_split(hidden.shape[0])
+        if split is not None and not self._overlap_confirmed:
+            self._confirm_overlap(split, hidden)
+            split = self._prefill_split(hidden.shape[0])
         if split is None:
             return run_single(self._steps(hidden, positions, hashes))
         first, second = run_halves(
@@ -232,6 +236,19 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         return torch.nn.functional.rms_norm(
             hidden, (hidden.shape[-1],), self.norm.weight.float(), self.norm.variance_epsilon
         )
+
+    def _confirm_overlap(self, split: int, hidden: torch.Tensor) -> None:
+        """At the first split prefill, which every rank reaches at the same step, measure whether a half's
+        all-reduce on the communication stream runs beside a GEMM on the main stream, and drop the stream
+        (prefill runs unsplit) on every rank when the worst rank hides less than `DBO_MIN_HIDDEN` of it."""
+        self._overlap_confirmed = True
+        keep, worst = overlap_verdict(measure_overlap(self._comm_stream, split, hidden.shape[-1], hidden.dtype))
+        if keep:
+            logger.info("Prefill DBO: the communication stream hides %.0f%% of a half's all-reduce", worst * 100)
+            return
+        logger.error("DBO comm stream does not overlap compute (hidden %.0f%%); running prefill unsplit",
+                     worst * 100)
+        self._comm_stream = None
 
     def _prefill_split(self, num_tokens: int) -> int | None:
         """Where to split this step's rows into two halves whose collectives overlap each other's
