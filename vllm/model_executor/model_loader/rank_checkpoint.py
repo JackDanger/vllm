@@ -11,9 +11,10 @@ while all of this still matches; anything else loads normally and rebuilds it:
   directory (config, index, every shard's size, inode, ctime and header), the model, load,
   parallel and cache configuration minus the fields in `RUNTIME_FIELDS`, the loader, and the
   versions of the packages in `PACKAGES`;
-- its metadata: the parameter schema, the content hash of every source file that ran during model
-  init and `load_weights` (except this module, whose file layout `FORMAT_VERSION` covers, and vllm/envs.py,
-  whose values are checked below), and the value of every `VLLM_` setting read during them and of any variable
+- its metadata: the parameter schema, a digest of every function that ran during model init and
+  `load_weights` (its bytecode and the plain module constants it names, so edits to other functions in the same
+  file, such as a forward or post-processing, keep the file; except this module, whose file layout
+  `FORMAT_VERSION` covers, and vllm/envs.py, whose values are checked below), and the value of every `VLLM_` setting read during them and of any variable
   naming a path under /models, with that path's file tree (`weight_env`).
 Every rank must have a valid file for any rank to use its own, so ranks never diverge.
 
@@ -38,8 +39,10 @@ directory of `/models/_cache`, named like a cache file, a verified marker or a t
 import contextlib
 import fcntl
 import hashlib
+import importlib
 import importlib.metadata
 import json
+import marshal
 import os
 import re
 import shutil
@@ -49,6 +52,7 @@ import sys
 import sysconfig
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -144,11 +148,12 @@ def safe_unlink(path: Path, root: Path | None = None) -> None:
 class Recording:
     files: set[str] = field(default_factory=set)
     env: set[str] = field(default_factory=set)
+    code: set[types.CodeType] = field(default_factory=set)
 
 
 @contextlib.contextmanager
 def recording(active: bool) -> Iterator[Recording]:
-    """Records the source files that run and the environment variables read, in every thread."""
+    """Records the functions that run and the environment variables read, in every thread."""
     record = Recording()
     if not active:
         yield record
@@ -157,6 +162,7 @@ def recording(active: bool) -> Iterator[Recording]:
     def profile(frame, event, arg):
         if event == "call":
             record.files.add(frame.f_code.co_filename)
+            record.code.add(frame.f_code)
 
     original = os._Environ.__getitem__
 
@@ -253,12 +259,18 @@ class Plan:
         metadata = _metadata(self.path)
         if metadata is None:
             return False
-        for source, digest in json.loads(metadata["files"]).items():
-            if source in UNCHECKED_SOURCES:
-                continue
-            if not os.path.isfile(source) or _file_digest(source) != digest:
-                logger.info("Rank checkpoint %s predates a change to %s", self.path, source)
-                return False
+        if "code" in metadata:
+            for key, digest in json.loads(metadata["code"]).items():
+                if _current_code_digest(key, digest) != digest:
+                    logger.info("Rank checkpoint %s predates a change to %s", self.path, key)
+                    return False
+        else:
+            for source, digest in json.loads(metadata["files"]).items():
+                if source in UNCHECKED_SOURCES:
+                    continue
+                if not os.path.isfile(source) or _file_digest(source) != digest:
+                    logger.info("Rank checkpoint %s predates a change to %s", self.path, source)
+                    return False
         for name, digest in json.loads(metadata["env"]).items():
             if weight_env(name) and _env_digest(name) != digest:
                 logger.info("Rank checkpoint %s was built with another value of %s", self.path, name)
@@ -283,7 +295,8 @@ class Plan:
         with recording(True) as during:
             load_weights()
         try:
-            self._build(model, state, schema, Recording(init.files | during.files, init.env | during.env))
+            self._build(model, state, schema,
+                        Recording(init.files | during.files, init.env | during.env, init.code | during.code))
         except OSError as error:
             logger.warning("Rank checkpoint %s not saved: %s", self.path, error)
 
@@ -339,7 +352,7 @@ class Plan:
             return
         metadata = {
             "schema": schema,
-            "files": json.dumps(_source_digests(record.files), sort_keys=True),
+            "code": json.dumps(_code_digests(record.code), sort_keys=True),
             "env": json.dumps({name: _env_digest(name) for name in sorted(record.env) if weight_env(name)},
                               sort_keys=True),
             "fingerprint": json.dumps(_fingerprint(model), sort_keys=True),
@@ -463,6 +476,95 @@ def _package_versions() -> dict[str, str | None]:
 
 def _file_digest(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _code_digests(codes: set[types.CodeType]) -> dict[str, str]:
+    """A digest per function that ran, keyed `<file>::<qualified name>`: of its bytecode and the plain module
+    constants it names, without line numbers, so edits elsewhere in its file leave it valid; or of its whole
+    file (`file:` digests) when the name cannot be looked up again."""
+    digests = {}
+    for code in codes:
+        path = code.co_filename
+        if code.co_qualname == "<module>" or not path.startswith(SOURCE_ROOTS) or path in UNCHECKED_SOURCES \
+                or not os.path.isfile(path):
+            continue
+        key = f"{path}::{code.co_qualname}"
+        module = _module_of(path)
+        current = _lookup(module, code.co_qualname) if module is not None else None
+        digests[key] = _code_digest(code, vars(module)) if current is code else "file:" + _file_digest(path)
+    return digests
+
+
+def _current_code_digest(key: str, recorded: str) -> str | None:
+    path, qualname = key.split("::", 1)
+    if path in UNCHECKED_SOURCES:
+        return recorded
+    if not os.path.isfile(path):
+        return None
+    if recorded.startswith("file:"):
+        return "file:" + _file_digest(path)
+    module = _module_of(path)
+    code = _lookup(module, qualname) if module is not None else None
+    return _code_digest(code, vars(module)) if code is not None else None
+
+
+def _module_of(path: str) -> types.ModuleType | None:
+    real = os.path.realpath(path)
+    for module in list(sys.modules.values()):
+        file = getattr(module, "__file__", None)
+        if file and os.path.realpath(file) == real:
+            return module
+    for root in sorted(SOURCE_ROOTS, key=len, reverse=True):
+        base = os.path.dirname(root) if root == SOURCE_ROOTS[0] or os.path.basename(root) == "vllm" else root
+        if real.startswith(os.path.realpath(base) + os.sep):
+            name = os.path.relpath(real, os.path.realpath(base))[:-3].replace(os.sep, ".").removesuffix(".__init__")
+            try:
+                return importlib.import_module(name)
+            except Exception:
+                return None
+    return None
+
+
+def _lookup(module: types.ModuleType, qualname: str) -> types.CodeType | None:
+    target: object = module
+    for part in qualname.split("."):
+        if part.startswith("<"):
+            return None
+        target = vars(target).get(part) if hasattr(target, "__dict__") else None
+        if target is None:
+            return None
+    for attribute in ("fget", "__func__", "__wrapped__"):
+        target = getattr(target, attribute, target)
+    code = getattr(target, "__code__", None)
+    return code if isinstance(code, types.CodeType) and code.co_qualname == qualname else None
+
+
+def _normalized(code: types.CodeType) -> types.CodeType:
+    consts = tuple(_normalized(c) if isinstance(c, types.CodeType) else c for c in code.co_consts)
+    return code.replace(co_filename="", co_firstlineno=1, co_linetable=b"", co_consts=consts)
+
+
+def _names(code: types.CodeType) -> set[str]:
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _names(const)
+    return names
+
+
+def _plain(value) -> bool:
+    if isinstance(value, (bool, int, float, str, bytes)) or value is None:
+        return True
+    return isinstance(value, (tuple, frozenset)) and all(_plain(item) for item in value)
+
+
+def _code_digest(code: types.CodeType, module_globals: dict) -> str:
+    digest = hashlib.sha256(marshal.dumps(_normalized(code)))
+    for name in sorted(_names(code)):
+        value = module_globals.get(name)
+        if name in module_globals and _plain(value):
+            digest.update(f"{name}={value!r}".encode())
+    return digest.hexdigest()[:16]
 
 
 def _source_digests(files: set[str]) -> dict[str, str]:

@@ -267,3 +267,38 @@ def test_a_runtime_setting_held_in_a_module_does_not_refuse_a_read():
     first.cache_config = CacheConfig(gpu_memory_utilization=0.93)
     second.cache_config = CacheConfig(gpu_memory_utilization=0.95)
     assert rank_checkpoint._fingerprint(first) == rank_checkpoint._fingerprint(second)
+
+
+MODULE = '''LIMIT = 4
+
+
+def loads():
+    return [LIMIT, 2]
+
+
+def forwards():
+    return 1
+'''
+
+
+def test_only_edits_to_functions_that_ran_or_their_constants_invalidate_a_checkpoint(tmp_path, monkeypatch):
+    import importlib
+    import sys
+
+    path = tmp_path / "hy4_checkpoint_probe.py"
+    path.write_text(MODULE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(rank_checkpoint, "SOURCE_ROOTS", (str(tmp_path),))
+    module = importlib.import_module("hy4_checkpoint_probe")
+    (key, digest), = rank_checkpoint._code_digests({module.loads.__code__}).items()
+    assert key.endswith("::loads") and not digest.startswith("file:")
+
+    def after(source: str) -> str | None:
+        path.write_text(source)
+        importlib.reload(sys.modules["hy4_checkpoint_probe"])
+        return rank_checkpoint._current_code_digest(key, digest)
+
+    assert after("\n\n" + MODULE.replace("return 1", "return 7")) == digest
+    assert after(MODULE.replace("LIMIT = 4", "LIMIT = 5")) != digest
+    assert after(MODULE.replace("[LIMIT, 2]", "[LIMIT, 3]")) != digest
+    assert after(MODULE) == digest
