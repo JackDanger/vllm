@@ -1152,9 +1152,10 @@ def _stream_runs(path: Path, descriptor: int,
                  runs: list[tuple[int, int, list[tuple[int, int, torch.Tensor]]]]) -> None:
     """Reads `runs` on a thread into two staging buffers and copies each into its destinations here.
 
-    The copies run on a side stream that first waits for the current stream, whose queue may still hold model
-    init's writes to these same parameters (norm weights set to one, sinks to -inf): without that wait those
-    writes could land after the loaded values. The staging leaves the pinned-host cache when the read ends."""
+    The copies run on the current stream, behind model init's queued writes to these same parameters (norm
+    weights set to one, sinks to -inf), and take no stream of their own: a stream taken from the pool here
+    shifts every later one, the prefill DBO communication stream among them, to the next stream of the pool
+    and its hardware queue. The staging leaves the pinned-host cache when the read ends."""
     pinned = torch.cuda.is_available()
     staging = [_aligned_staging(pinned) for _ in range(2)]
     views = [memoryview(buffer.numpy()) for buffer in staging]
@@ -1196,20 +1197,16 @@ def _stream_runs(path: Path, descriptor: int,
 
     thread = threading.Thread(target=reader, name="rank-checkpoint-reader", daemon=True)
     thread.start()
-    stream = torch.cuda.Stream() if pinned else None
-    if stream is not None:
-        stream.wait_stream(torch.cuda.current_stream())
     try:
         while (item := filled.get()) is not None:
             index, slot, shift = item
             _, _, parts = runs[index]
-            with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
-                for start, size, destination in parts:
-                    destination.copy_(staging[slot][shift + start:shift + start + size], non_blocking=True)
+            for start, size, destination in parts:
+                destination.copy_(staging[slot][shift + start:shift + start + size], non_blocking=pinned)
             copied = None
-            if stream is not None:
+            if pinned:
                 copied = torch.cuda.Event()
-                copied.record(stream)
+                copied.record()
             free.put((slot, copied))
     finally:
         stop.set()
@@ -1218,11 +1215,10 @@ def _stream_runs(path: Path, descriptor: int,
         thread.join()
         if direct is not None:
             os.close(direct)
-        if stream is not None:
-            torch.cuda.current_stream().wait_stream(stream)
-            stream.synchronize()
-        del views, staging
+        del views
         if pinned:
+            torch.cuda.current_stream().synchronize()
+            del staging
             torch._C._host_emptyCache()
     if failure:
         raise failure[0]
