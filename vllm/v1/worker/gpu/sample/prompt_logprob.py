@@ -196,6 +196,9 @@ def get_prompt_logprobs_token_ids(
     return token_ids
 
 
+PROMPT_LOGPROB_CHUNK_ROWS = 256
+
+
 def compute_prompt_logprobs_with_chunking(
     prompt_token_ids: torch.Tensor,
     prompt_hidden_states: torch.Tensor,
@@ -203,16 +206,13 @@ def compute_prompt_logprobs_with_chunking(
     num_prompt_logprobs: int,
     logprobs_mode: LogprobsMode = "raw_logprobs",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Since materializing the full prompt logits can take too much memory,
-    # we compute it in chunks.
-    CHUNK_SIZE = 1024
     token_ids = []
     scores = []
     ranks = []
     logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
     prompt_token_ids = prompt_token_ids.to(torch.int64)
-    for start_idx in range(0, prompt_token_ids.shape[0], CHUNK_SIZE):
-        end_idx = start_idx + CHUNK_SIZE
+    for start_idx in range(0, prompt_token_ids.shape[0], PROMPT_LOGPROB_CHUNK_ROWS):
+        end_idx = start_idx + PROMPT_LOGPROB_CHUNK_ROWS
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         requested_num = (
