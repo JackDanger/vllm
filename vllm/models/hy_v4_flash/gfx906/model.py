@@ -254,23 +254,39 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         """Where to split this step's rows into two halves whose collectives overlap each other's
         compute (`microbatch.run_halves`), or None to run it unsplit: only an eager, untraced,
         non-uniform step of at least PREFILL_DBO_MIN_TOKENS rows, with HY4_PREFILL_DBO=1 (a communication
-        stream), at TP > 1,
-        with nothing else in the forward issuing collectives (routed-experts capture, MoE tripwire)."""
-        if (
-            self._comm_stream is None
-            or num_tokens < PREFILL_DBO_MIN_TOKENS
-            or get_tensor_model_parallel_world_size() == 1
-            or trace.DIRECTORY
-            or self.captures_routed_experts
-            or moe_tripwire.ENABLED
-            or torch.cuda.is_current_stream_capturing()
-            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
-        ):
+        stream), at TP > 1, with nothing else in the forward issuing collectives (routed-experts capture,
+        MoE tripwire). A step of that many rows left unsplit logs its first refusing condition, once per
+        condition."""
+        if num_tokens < PREFILL_DBO_MIN_TOKENS:
             return None
-        meta = self.layers[0].self_attn.cache.metadata()
-        if meta is None or meta.uniform_query_len is not None or meta.num_actual_tokens != num_tokens:
+        refusal = self._split_refusal(num_tokens)
+        if refusal is not None:
+            logger.info_once("Prefill DBO: a step of %d+ rows runs unsplit: %s", PREFILL_DBO_MIN_TOKENS, refusal,
+                             scope="local")
             return None
         return num_tokens // 2
+
+    def _split_refusal(self, num_tokens: int) -> str | None:
+        refusals = (
+            (lambda: self._comm_stream is None, "no communication stream"),
+            (lambda: get_tensor_model_parallel_world_size() == 1, "TP 1"),
+            (lambda: trace.DIRECTORY, "HY4_TRACE_DIR"),
+            (lambda: self.captures_routed_experts, "routed-experts capture"),
+            (lambda: moe_tripwire.ENABLED, "MoE tripwire"),
+            (torch.cuda.is_current_stream_capturing, "graph capture"),
+            (lambda: get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE, "CUDA graph mode"),
+        )
+        for refuses, reason in refusals:
+            if refuses():
+                return reason
+        meta = self.layers[0].self_attn.cache.metadata()
+        if meta is None:
+            return "no Flash cache metadata"
+        if meta.uniform_query_len is not None:
+            return "uniform query length"
+        if meta.num_actual_tokens != num_tokens:
+            return "metadata token count differs from the step's"
+        return None
 
     def verify_loaded_parts(self) -> None:
         for layer_id in self.local_engram_layer_ids:
