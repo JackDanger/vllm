@@ -661,3 +661,20 @@ def test_a_value_that_changes_after_the_read_refuses_the_file(key_dir, monkeypat
 def test_a_file_without_sample_hashes_is_still_read(key_dir):
     plan, fresh = build_then_read(key_dir)
     assert plan.verified.exists() and not plan.refused(0).exists()
+
+
+def test_a_set_built_in_dev_mode_is_read_by_a_server_without_it(monkeypatch):
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
+    monkeypatch.setenv("VLLM_GFX906_INT4_LINEAR", "1")
+    recorded = {name: rank_checkpoint._env_digest(name) for name in ("VLLM_SERVER_DEV_MODE", "VLLM_GFX906_INT4_LINEAR")}
+    metadata = {"code": "{}", "code_scope": rank_checkpoint.CODE_SCOPE, "env": json.dumps(recorded)}
+    monkeypatch.delenv("VLLM_SERVER_DEV_MODE")
+    assert rank_checkpoint._stale(metadata) == []
+    monkeypatch.setenv("VLLM_GFX906_INT4_LINEAR", "0")
+    assert rank_checkpoint._stale(metadata) == ["setting VLLM_GFX906_INT4_LINEAR"]
+
+
+def test_settings_only_serving_acts_on_are_not_weight_settings():
+    for name in rank_checkpoint.SERVING_ONLY_SETTINGS:
+        assert not rank_checkpoint.weight_env(name), name
+    assert rank_checkpoint.weight_env("VLLM_ROCM_USE_AITER_MOE")

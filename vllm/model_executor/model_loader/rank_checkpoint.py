@@ -22,7 +22,9 @@ while all of this still matches; anything else loads normally and rebuilds it:
   bodies or that match `WEIGHT_CODE` are compared. This module, whose file layout `FORMAT_VERSION` covers, and
   vllm/envs.py, whose values are checked below, are never keyed. Also the value of every `VLLM_` setting read
   during init and `load_weights` and of any variable naming a path under /models, with that path's file tree
-  (`weight_env`).
+  (`weight_env`), except settings only the API server or the engine's runtime acts on (`SERVING_ONLY_SETTINGS`:
+  dev mode, attention softmax segments, the shared-experts stream, routing simulation), which no saved byte
+  depends on.
 Every rank must have a valid file for any rank to use its own, so ranks never diverge.
 
 Sets: one static key keeps up to `MAX_SETS` builds side by side, named `<stem>-rank<r>-<key>-<set>` where the set is
@@ -119,6 +121,12 @@ RUNTIME_FIELDS = re.compile(
     r"enforce_eager|max_seq_len_to_capture|disable_log|_log_|(^|_)rank$|data_parallel_index"
 )
 RUNTIME_ENV = re.compile(r"PORT|_IP$|ADDR|MASTER|FINGERPRINT|USAGE_STATS|MULTIPROC|OMP_NUM_THREADS|TARGET_DEVICE|LOG|CUDAGRAPH")
+SERVING_ONLY_SETTINGS = frozenset({
+    "VLLM_SERVER_DEV_MODE",
+    "VLLM_TRITON_ATTN_NUM_PAR_SOFTMAX_SEGMENTS",
+    "VLLM_DISABLE_SHARED_EXPERTS_STREAM",
+    "VLLM_MOE_ROUTING_SIMULATION_STRATEGY",
+})
 SELF = str(Path(__file__).resolve())
 ENV_REGISTRY = str(Path(__file__).resolve().parents[2] / "envs.py")
 UNCHECKED_SOURCES = frozenset({SELF, ENV_REGISTRY})
@@ -840,7 +848,10 @@ def _source_digests(files: set[str]) -> dict[str, str]:
 
 def weight_env(name: str) -> bool:
     """Whether an environment variable read during the build can change the weights: a `VLLM_`
-    setting outside `RUNTIME_ENV`, or any variable naming a path under /models."""
+    setting outside `RUNTIME_ENV` and `SERVING_ONLY_SETTINGS`, or any variable naming a path under /models.
+    Files that recorded a setting this excludes still match whatever it reads now."""
+    if name in SERVING_ONLY_SETTINGS:
+        return False
     return (name.startswith("VLLM_") and not RUNTIME_ENV.search(name)) or _models_path(os.environ.get(name)) is not None
 
 
