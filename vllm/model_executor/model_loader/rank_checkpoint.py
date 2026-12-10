@@ -1150,7 +1150,11 @@ def _runs(pieces: list[tuple[int, int, torch.Tensor]]) -> list[tuple[int, int, l
 
 def _stream_runs(path: Path, descriptor: int,
                  runs: list[tuple[int, int, list[tuple[int, int, torch.Tensor]]]]) -> None:
-    """Reads `runs` on a thread into two staging buffers and copies each into its destinations here."""
+    """Reads `runs` on a thread into two staging buffers and copies each into its destinations here.
+
+    The copies run on a side stream that first waits for the current stream, whose queue may still hold model
+    init's writes to these same parameters (norm weights set to one, sinks to -inf): without that wait those
+    writes could land after the loaded values. The staging leaves the pinned-host cache when the read ends."""
     pinned = torch.cuda.is_available()
     staging = [_aligned_staging(pinned) for _ in range(2)]
     views = [memoryview(buffer.numpy()) for buffer in staging]
@@ -1193,6 +1197,8 @@ def _stream_runs(path: Path, descriptor: int,
     thread = threading.Thread(target=reader, name="rank-checkpoint-reader", daemon=True)
     thread.start()
     stream = torch.cuda.Stream() if pinned else None
+    if stream is not None:
+        stream.wait_stream(torch.cuda.current_stream())
     try:
         while (item := filled.get()) is not None:
             index, slot, shift = item
@@ -1213,7 +1219,11 @@ def _stream_runs(path: Path, descriptor: int,
         if direct is not None:
             os.close(direct)
         if stream is not None:
+            torch.cuda.current_stream().wait_stream(stream)
             stream.synchronize()
+        del views, staging
+        if pinned:
+            torch._C._host_emptyCache()
     if failure:
         raise failure[0]
 
