@@ -7,8 +7,14 @@ and each sparse layer additionally owns an indexer cache (`[raw key | pooled
 group key]` per token). Both are cache-only layers: vLLM allocates their pages
 and builds their metadata, and the model's own kernels read and write them, so
 neither depends on an MLA attention backend.
+
+A prefill chunk split into two halves for dual-batch overlap reads each half's
+rows through `metadata_rows`: while it is active, every Flash cache layer's
+metadata is that row range's view (`FlashCacheMetadata.rows`).
 """
 
+import contextlib
+import contextvars
 from dataclasses import dataclass
 
 import torch
@@ -27,6 +33,19 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowMLASpec
 
 
 UNIFORM_MAX_QUERY_LEN = 8
+_ROW_RANGE: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
+    "hy4_flash_metadata_rows", default=None
+)
+
+
+@contextlib.contextmanager
+def metadata_rows(lo: int, hi: int):
+    """Within this block, Flash cache metadata describes only rows [lo, hi) of the step."""
+    token = _ROW_RANGE.set((lo, hi))
+    try:
+        yield
+    finally:
+        _ROW_RANGE.reset(token)
 
 
 @triton.jit
@@ -84,6 +103,39 @@ class FlashCacheMetadata:
             else:
                 cached = self.host_token_request
             self.__dict__["_hy4_token_request"] = cached
+        return cached
+
+    def rows(self, lo: int, hi: int) -> "FlashCacheMetadata":
+        """This step's metadata for rows [lo, hi) only, computed once per range.
+
+        Per-token fields are sliced; per-request ones (block table, sequence
+        lengths) are kept, so the rows still reach their requests' earlier
+        tokens through the block table. Query starts are shifted to the range
+        and, on the host, clipped to it, so row-index comparisons against them
+        (each request's last rows, its row segments) hold within the range.
+        """
+        if self.uniform_query_len is not None:
+            raise ValueError("row views are for non-uniform (prefill) batches only")
+        if not 0 <= lo < hi <= self.num_actual_tokens:
+            raise ValueError(f"rows [{lo}, {hi}) outside a {self.num_actual_tokens}-token step")
+        key = f"_hy4_rows_{lo}_{hi}"
+        cached = self.__dict__.get(key)
+        if cached is None:
+            cached = FlashCacheMetadata(
+                query_start_loc=self.query_start_loc - lo,
+                seq_lens=self.seq_lens,
+                block_table=self.block_table,
+                slot_mapping=self.slot_mapping[lo:hi],
+                num_actual_tokens=hi - lo,
+                num_reqs=self.num_reqs,
+                block_size=self.block_size,
+                token_position=self.token_position[lo:hi],
+                uniform_query_len=None,
+                query_start_loc_cpu=[min(max(start - lo, 0), hi - lo) for start in self.query_start_loc_cpu],
+                seq_lens_cpu=self.seq_lens_cpu,
+                host_token_request=self.token_request()[lo:hi],
+            )
+            self.__dict__[key] = cached
         return cached
 
     def slots(self, requests: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -224,4 +276,5 @@ class FlashCache(DeepseekV32IndexerCache):
         meta = metadata.get(self.prefix)
         if meta is None or meta.num_actual_tokens == 0:
             return None
-        return meta
+        row_range = _ROW_RANGE.get()
+        return meta if row_range is None else meta.rows(*row_range)

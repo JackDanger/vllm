@@ -8,13 +8,16 @@ own sparse MLA and IndexPool kernels instead of upstream's AITER/fp8 path. Its
 checkpoint loading, Engram hashing and MoE blocks are upstream's.
 """
 
+import os
 from collections.abc import Iterable
 
 import torch
 from torch import nn
 
-from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fused_moe import moe_tripwire
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -41,9 +44,16 @@ from . import trace
 from .attention import HYV4FlashGfx906Attention
 from .engram import Gfx906FlashEngram
 from .hc import HCHead, HCLayer
+from .microbatch import run_halves, run_single
 from .moe import HYV4FlashFeedForward, HYV4FlashMoE
 
 logger = init_logger(__name__)
+
+PREFILL_DBO_MIN_TOKENS = 512
+
+
+def _normed(x: torch.Tensor, norm: RMSNorm | None) -> torch.Tensor:
+    return norm(x) if norm is not None else x
 
 
 def normalize_config(config):
@@ -75,14 +85,21 @@ class HYV4FlashGfx906DecoderLayer(nn.Module):
         self.hc_mlp_layer = HCLayer(config, f"{prefix}.hc_mlp_layer")
 
     def forward(self, positions: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
+        return run_single(self.steps(positions, streams))
+
+    def steps(self, positions: torch.Tensor, streams: torch.Tensor):
+        """This layer as a forward generator (`microbatch`): yields its attention and MLP partials
+        for their tensor-parallel reductions, then applies each sandwich norm to the reduced sum."""
         dtype = self.act_dtype
         streams = self.hc_attn_layer.prepare_input(streams)
         x, post = self.hc_attn_layer.pre(streams, dtype, self.input_layernorm)
-        x = self.self_attn(positions, x)
+        x = yield ("all_reduce", (self.layer_idx, "attn"), self.self_attn(positions, x))
+        x = _normed(x, self.self_attn.output_norm)
         trace.record(f"L{self.layer_idx}.attn", x)
         streams, partial = HCLayer.post_into(x, streams, post, self.hc_mlp_layer)
         x, post = self.hc_mlp_layer.pre(streams, dtype, self.post_attention_layernorm, partial)
-        x = self.mlp(x)
+        x = yield ("all_reduce", (self.layer_idx, "mlp"), self.mlp(x))
+        x = _normed(x, self.mlp.output_norm)
         trace.record(f"L{self.layer_idx}.mlp", x)
         return HCLayer.post(x, streams, post)
 
@@ -105,6 +122,11 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
         self.hc_head = HCHead(config, f"{prefix}.hc_head")
         self.num_redundant_experts = 0
         self.init_engram(vllm_config, prefix)
+        self.engram_hash_index = {
+            layer_id - 1: index for index, layer_id in enumerate(config.engram_layer_ids or ())
+        }
+        self.captures_routed_experts = bool(vllm_config.model_config.enable_return_routed_experts)
+        self._comm_stream: torch.cuda.Stream | None = None
         self._expert_mapping = fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="gate_proj",
@@ -175,21 +197,53 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
                 self.layers[0].self_attn.cache.prefix,
                 hashes,
             )
-        hash_indices = {
-            layer_id - 1: index
-            for index, layer_id in enumerate(self.config.engram_layer_ids or ())
-        }
+        split = self._prefill_split(hidden.shape[0])
+        if split is None:
+            return run_single(self._steps(hidden, positions, hashes))
+        if self._comm_stream is None:
+            self._comm_stream = torch.cuda.Stream()
+        first, second = run_halves(
+            self._steps(hidden[:split], positions[:split], None if hashes is None else hashes[:, :split]),
+            self._steps(hidden[split:], positions[split:], None if hashes is None else hashes[:, split:]),
+            split, hidden.shape[0], self._comm_stream,
+        )
+        return torch.cat((first, second))
+
+    def _steps(self, hidden, positions, hashes):
+        """The layers, Engram and the head as a forward generator over these rows (`microbatch`)."""
         for index, layer in enumerate(self.layers):
-            if index in hash_indices:
+            hash_index = self.engram_hash_index.get(index)
+            if hash_index is not None:
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
-                trace.record(f"L{index}.hashes", hashes[hash_indices[index]])
-                hidden = layer.engram_layer(hidden, hashes[hash_indices[index]])
+                trace.record(f"L{index}.hashes", hashes[hash_index])
+                hidden = yield from layer.engram_layer.steps(hidden, hashes[hash_index])
                 trace.record(f"L{index}.engram", hidden)
-            hidden = layer(positions, hidden)
+            hidden = yield from layer.steps(positions, hidden)
         hidden = self.hc_head(hidden)
         return torch.nn.functional.rms_norm(
             hidden, (hidden.shape[-1],), self.norm.weight.float(), self.norm.variance_epsilon
         )
+
+    def _prefill_split(self, num_tokens: int) -> int | None:
+        """Where to split this step's rows into two halves whose collectives overlap each other's
+        compute (`microbatch.run_halves`), or None to run it unsplit: only an eager, untraced,
+        non-uniform step of at least PREFILL_DBO_MIN_TOKENS rows, with HY4_PREFILL_DBO=1, at TP > 1,
+        with nothing else in the forward issuing collectives (routed-experts capture, MoE tripwire)."""
+        if (
+            os.environ.get("HY4_PREFILL_DBO") != "1"
+            or num_tokens < PREFILL_DBO_MIN_TOKENS
+            or get_tensor_model_parallel_world_size() == 1
+            or trace.DIRECTORY
+            or self.captures_routed_experts
+            or moe_tripwire.ENABLED
+            or torch.cuda.is_current_stream_capturing()
+            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+        ):
+            return None
+        meta = self.layers[0].self_attn.cache.metadata()
+        if meta is None or meta.uniform_query_len is not None or meta.num_actual_tokens != num_tokens:
+            return None
+        return num_tokens // 2
 
     def verify_loaded_parts(self) -> None:
         for layer_id in self.local_engram_layer_ids:

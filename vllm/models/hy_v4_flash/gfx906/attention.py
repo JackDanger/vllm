@@ -300,13 +300,20 @@ class HYV4FlashGfx906Attention(nn.Module):
         out = self.o_proj(out.flatten(1))[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
 
+    @property
+    def output_norm(self) -> RMSNorm | None:
+        """The sandwich RMSNorm on this layer's reduced output."""
+        return self.post_proj_norm
+
     def forward(self, positions, hidden_states):
+        """This rank's o_proj partial, before the tensor-parallel reduce and `output_norm`, which the
+        decoder layer applies (`finish` does both, for the drafter)."""
         q_c, q, kv, gate = self.project(hidden_states)
         out = hidden_states.new_empty(
             hidden_states.shape[0], self.num_local_heads, self.v_head_dim
         )
         _attend(self, hidden_states, q_c, q, kv, positions, gate, out)
-        return self.finish(out)
+        return self.o_proj.quant_method.apply(self.o_proj, out.flatten(1), None)
 
 
 @eager_break_during_capture

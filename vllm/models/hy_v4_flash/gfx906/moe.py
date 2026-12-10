@@ -222,6 +222,7 @@ class HYV4FlashFeedForward(HYV4FeedForward):
             config.intermediate_size,
             config.hidden_act,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=prefix,
         )
         self.post_fc2_norm = (
@@ -230,9 +231,10 @@ class HYV4FlashFeedForward(HYV4FeedForward):
             else None
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        result = super().forward(x)
-        return self.post_fc2_norm(result) if self.post_fc2_norm is not None else result
+    @property
+    def output_norm(self) -> RMSNorm | None:
+        """The sandwich RMSNorm on this block's output once the decoder layer has reduced it."""
+        return self.post_fc2_norm
 
 
 class HYV4FlashMoE(HYV4MoEFused):
@@ -268,6 +270,7 @@ class HYV4FlashMoE(HYV4MoEFused):
             routed_hidden_size=latent,
             routed_input_transform=down,
             routed_output_transform=up,
+            reduce_results=False,
         )
         self.routed_expert_down_proj = down
         self.routed_expert_up_proj = up
@@ -277,10 +280,8 @@ class HYV4FlashMoE(HYV4MoEFused):
             else None
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        result = super().forward(hidden_states)
-        return (
-            self.combine_output_norm(result)
-            if self.combine_output_norm is not None
-            else result
-        )
+    @property
+    def output_norm(self) -> RMSNorm | None:
+        """The sandwich RMSNorm on this block's output once the decoder layer has reduced it; the
+        block returns this rank's partial (routed and shared experts summed)."""
+        return self.combine_output_norm

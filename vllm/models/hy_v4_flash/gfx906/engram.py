@@ -20,7 +20,6 @@ from torch import nn
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.models.hy_v4_flash.common.engram import head_range
@@ -28,6 +27,7 @@ from vllm.models.hy_v4_flash.common.engram_ops import gated_update
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 from .engram_int4 import lookup_norm_int4, quantize_rows_int4
+from .microbatch import run_single
 
 logger = init_logger(__name__)
 
@@ -218,6 +218,11 @@ class Gfx906FlashEngram(nn.Module):
         return target, index
 
     def forward(self, hidden, hashes):
+        return run_single(self.steps(hidden, hashes))
+
+    def steps(self, hidden, hashes):
+        """This layer as a forward generator (`microbatch`): yields the sum of the ranks' partial
+        projections."""
         local = self.multi_head_embedding
         packed, scales, mins = local.tables()
         x = lookup_norm_int4(
@@ -235,7 +240,7 @@ class Gfx906FlashEngram(nn.Module):
             x, self.proj_weight.flatten(0, 1), self.proj_bias.flatten()
         )
         if local.tp_size > 1:
-            proj = tensor_model_parallel_all_reduce(proj)
+            proj = yield ("all_reduce", ("engram", self.layer_id), proj)
         return gated_update(
             hidden,
             proj.to(hidden.dtype),
