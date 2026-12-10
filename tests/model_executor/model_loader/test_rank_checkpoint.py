@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -289,6 +290,7 @@ def test_only_edits_to_functions_that_ran_or_their_constants_invalidate_a_checkp
     path.write_text(MODULE)
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(rank_checkpoint, "SOURCE_ROOTS", (str(tmp_path),))
+    monkeypatch.setattr(rank_checkpoint, "VLLM_TREE", str(tmp_path) + os.sep)
     module = importlib.import_module("hy4_checkpoint_probe")
     (key, digest), = rank_checkpoint._code_digests({module.loads.__code__}).items()
     assert key.endswith("::loads") and not digest.startswith("file:")
@@ -296,12 +298,263 @@ def test_only_edits_to_functions_that_ran_or_their_constants_invalidate_a_checkp
     def after(source: str) -> str | None:
         path.write_text(source)
         importlib.reload(sys.modules["hy4_checkpoint_probe"])
-        return rank_checkpoint._current_code_digest(key, digest)
+        return rank_checkpoint._current_code_digest(key, digest, rank_checkpoint.CODE_SCOPE)
 
     assert after("\n\n" + MODULE.replace("return 1", "return 7")) == digest
     assert after(MODULE.replace("LIMIT = 4", "LIMIT = 5")) != digest
     assert after(MODULE.replace("[LIMIT, 2]", "[LIMIT, 3]")) != digest
     assert after(MODULE) == digest
+
+
+PROBE = """import torch
+from torch import nn
+
+ROWS = 4
+_started = 1.5
+_GROUP = None
+
+
+def weight_loader(param, value):
+    param.data.copy_(value + 0 * _started + 0 * (_GROUP is None))
+
+
+def make_cache():
+    return [0]
+
+
+def sizes(rows):
+    return tuple(row * 2 for row in rows)
+
+
+class Probe(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(ROWS, 2), requires_grad=False)
+        self.weight.weight_loader = weight_loader
+        self.cache = make_cache()
+        self.scale = 1.0
+
+    def forward(self, x):
+        return x @ self.weight.T
+
+    def load_weights(self, weights):
+        sizes(range(2))
+        for name, value in weights:
+            getattr(self, name).weight_loader(getattr(self, name), value)
+"""
+
+
+@pytest.fixture
+def probe(tmp_path, monkeypatch):
+    import importlib
+    import sys
+
+    path = tmp_path / "hy4_probe_model.py"
+    path.write_text(PROBE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(rank_checkpoint, "SOURCE_ROOTS", (str(tmp_path),))
+    monkeypatch.setattr(rank_checkpoint, "VLLM_TREE", str(tmp_path) + os.sep)
+    module = importlib.import_module("hy4_probe_model")
+
+    def edit(source: str):
+        path.write_text(source)
+        return importlib.reload(sys.modules["hy4_probe_model"])
+
+    yield module, edit
+    sys.modules.pop("hy4_probe_model", None)
+
+
+def as_built_before_narrowing(metadata: dict[str, str], extra_codes=()) -> dict[str, str]:
+    """The same build as a file written before the narrowing: no scope, every plain global in each digest."""
+    recorded = {key: rank_checkpoint._current_code_digest(key, digest)
+                for key, digest in json.loads(metadata["code"]).items()}
+    for code in extra_codes:
+        key = f"{code.co_filename}::{code.co_qualname}"
+        recorded[key] = rank_checkpoint._current_code_digest(key, "")
+    old = {key: value for key, value in metadata.items() if key != "code_scope"}
+    old["code"] = json.dumps(recorded)
+    return old
+
+
+def build_probe(key_dir: Path, module) -> dict[str, str]:
+    plan = Plan(key_dir, STEM, 0, KEY)
+    with rank_checkpoint.recording(True) as init:
+        model = module.Probe()
+    plan.load(model, init, lambda: model.load_weights([("weight", torch.ones(module.ROWS, 2))]))
+    return rank_checkpoint._metadata(plan.path)
+
+
+def test_a_forward_edit_keeps_the_checkpoint(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    assert metadata["code_scope"] == rank_checkpoint.CODE_SCOPE
+    edit(PROBE.replace("return x @ self.weight.T", "return 2 * x @ self.weight.T"))
+    assert rank_checkpoint._stale_code(metadata) == []
+
+
+def test_an_init_edit_that_changes_no_parameter_keeps_the_checkpoint(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    edit(PROBE.replace("self.scale = 1.0", "self.scale = 1.0\n        self.extra = [3]")
+              .replace("return [0]", "return [0, 1]"))
+    assert rank_checkpoint._stale_code(metadata) == []
+
+
+def test_an_edit_to_a_weight_loader_or_load_weights_rebuilds(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    edit(PROBE.replace("param.data.copy_(value + 0 * _started + 0 * (_GROUP is None))", "param.data.copy_(value * 2)"))
+    assert [key.split("::")[1] for key in rank_checkpoint._stale_code(metadata)] == ["weight_loader"]
+    edit(PROBE.replace("for name, value in weights:", "for name, value in reversed(weights):"))
+    assert [key.split("::")[1] for key in rank_checkpoint._stale_code(metadata)] == ["Probe.load_weights"]
+
+
+def test_a_parameter_shape_change_in_init_changes_the_schema(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    changed = edit(PROBE.replace("ROWS = 4", "ROWS = 5"))
+    assert rank_checkpoint._stale_code(metadata) == []
+    assert rank_checkpoint._schema_hash(rank_checkpoint._unique_state(changed.Probe())) != metadata["schema"]
+
+
+def test_a_file_that_recorded_all_of_init_compares_only_what_is_not_an_init_body(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    old = as_built_before_narrowing(metadata, (module.Probe.__init__.__code__, module.make_cache.__code__))
+    edit(PROBE.replace("self.scale = 1.0", "self.scale = 2.0"))
+    assert rank_checkpoint._stale_code(old) == []
+    edit(PROBE.replace("return [0]", "return [0, 1]"))
+    assert [key.split("::")[1] for key in rank_checkpoint._stale_code(old)] == ["make_cache"]
+
+
+def test_a_member_a_newer_init_adds_does_not_refuse_a_read(key_dir):
+    def add_a_member(model):
+        model.group = "tp"
+
+    plan, _ = build_then_read(key_dir, add_a_member)
+    assert plan.verified.exists() and not plan.refused(0).exists()
+
+
+def test_a_per_process_or_unset_module_global_does_not_invalidate_a_new_checkpoint(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    assert any(key.endswith("::weight_loader") for key in json.loads(metadata["code"]))
+    edit(PROBE.replace("_started = 1.5", "_started = 2.25").replace("_GROUP = None", "_GROUP = object()"))
+    assert rank_checkpoint._stale_code(metadata) == []
+
+
+def test_a_constant_a_weight_loader_names_still_invalidates_a_new_checkpoint(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    edit(PROBE.replace("ROWS = 4", "ROWS = 4\nSCALE = 2").replace("0 * _started", "0 * _started * SCALE"))
+    assert [key.split("::")[1] for key in rank_checkpoint._stale_code(metadata)] == ["weight_loader"]
+
+
+def test_standard_library_and_site_packages_records_are_never_compared(key_dir, probe):
+    import logging
+
+    module, _ = probe
+    metadata = build_probe(key_dir, module)
+    old = as_built_before_narrowing(metadata)
+    old["code"] = json.dumps({**json.loads(old["code"]), f"{logging.__file__}::LogRecord.__init__": "0000000000000000"})
+    assert rank_checkpoint._stale_code(old) == []
+    assert not any(key.startswith(logging.__file__) for key in json.loads(metadata["code"]))
+
+
+def test_an_old_record_of_a_function_naming_a_per_process_global_is_accepted(key_dir, probe):
+    module, edit = probe
+    old = as_built_before_narrowing(build_probe(key_dir, module))
+    assert any(key.endswith("::weight_loader") for key in json.loads(old["code"]))
+    edit(PROBE.replace("_started = 1.5", "_started = 2.25"))
+    assert rank_checkpoint._stale_code(old) == []
+    edit(PROBE.replace("_started = 1.5", "_started = 2.25").replace("for name, value in weights:",
+                                                                     "for name, value in reversed(weights):"))
+    assert [key.split("::")[1] for key in rank_checkpoint._stale_code(old)] == ["Probe.load_weights"]
+
+
+def test_nested_code_is_keyed_by_its_own_bytecode_and_an_old_file_record_by_its_enclosing_function(key_dir, probe):
+    module, edit = probe
+    metadata = build_probe(key_dir, module)
+    nested = [key for key in json.loads(metadata["code"]) if key.endswith("sizes.<locals>.<genexpr>")]
+    assert nested and not json.loads(metadata["code"])[nested[0]].startswith("file:")
+    edit(PROBE.replace("_started = 1.5", "_started = 1.5\nUNRELATED = 3"))
+    assert rank_checkpoint._stale_code(metadata) == []
+    edit(PROBE.replace("row * 2 for row", "row * 3 for row"))
+    assert [key.split("::")[1] for key in rank_checkpoint._stale_code(metadata)] == [
+        "sizes", "sizes.<locals>.<genexpr>"]
+    old = as_built_before_narrowing(build_probe(key_dir, edit(PROBE)))
+    recorded = json.loads(old["code"])
+    recorded[nested[0]] = "file:" + rank_checkpoint._file_digest(nested[0].split("::")[0])
+    old["code"] = json.dumps(recorded)
+    edit(PROBE.replace("_started = 1.5", "_started = 1.5\nUNRELATED = 3"))
+    assert rank_checkpoint._stale_code(old) == []
+
+
+def test_monitoring_records_the_same_functions_as_a_profile_function(key_dir, probe):
+    module, _ = probe
+
+    def run(recorder) -> tuple[set, dict]:
+        record = rank_checkpoint.Recording()
+        with recorder(record):
+            model = module.Probe()
+            model.load_weights([("weight", torch.ones(module.ROWS, 2))])
+        functions = {(code.co_filename, code.co_qualname) for code in record.code
+                     if code.co_filename not in (rank_checkpoint.SELF, threading.__file__)}
+        return functions, rank_checkpoint._code_digests(record.code)
+
+    profiled, profiled_key = run(rank_checkpoint._profiling_code)
+    monitored, monitored_key = run(rank_checkpoint._recording_code)
+    assert monitored == profiled and monitored_key == profiled_key
+    assert {"Probe.__init__", "Probe.load_weights", "weight_loader", "make_cache", "sizes",
+            "sizes.<locals>.<genexpr>"} <= {qualname for _, qualname in monitored}
+    assert run(rank_checkpoint._recording_code) == (monitored, monitored_key)
+
+
+def set_files(key_dir: Path) -> list[str]:
+    return sorted(path.name for path in key_dir.glob(f"{STEM}-rank0-{KEY}*.safetensors"))
+
+
+def test_a_build_with_other_loading_code_writes_a_set_beside_the_first_and_a_read_picks_its_own(key_dir, probe):
+    module, edit = probe
+    build_probe(key_dir, module)
+    first = set_files(key_dir)
+    changed = PROBE.replace("param.data.copy_(value + 0 * _started", "param.data.copy_(value * 2 + 0 * _started")
+    build_probe(key_dir, edit(changed))
+    both = set_files(key_dir)
+    assert len(first) == 1 and len(both) == 2 and first[0] in both
+    reader = Plan(key_dir, STEM, 0, KEY)
+    assert reader.choose() and reader.path.name != first[0]
+    edit(PROBE)
+    reader = Plan(key_dir, STEM, 0, KEY)
+    assert reader.choose() and reader.path.name == first[0]
+    build_probe(key_dir, edit(PROBE.replace("param.data.copy_(value + 0 * _started", "param.data.copy_(value * 3 + 0 * _started")))
+    assert len(set_files(key_dir)) == rank_checkpoint.MAX_SETS and first[0] not in set_files(key_dir)
+
+
+def test_a_file_named_before_sets_is_still_read(key_dir, probe):
+    module, _ = probe
+    build_probe(key_dir, module)
+    (built,) = key_dir.glob(f"{STEM}-rank0-{KEY}-*.safetensors")
+    built.rename(key_dir / cache_name())
+    reader = Plan(key_dir, STEM, 0, KEY)
+    assert reader.choose() and reader.set_id is None and reader.path.name == cache_name()
+
+
+def test_a_changed_weight_setting_is_reported_with_the_code(key_dir, probe, monkeypatch):
+    module, _ = probe
+    metadata = build_probe(key_dir, module)
+    metadata = dict(metadata, env=json.dumps({"VLLM_GFX906_INT4_LINEAR": rank_checkpoint._env_digest("VLLM_GFX906_INT4_LINEAR")}))
+    assert rank_checkpoint._stale(metadata) == []
+    monkeypatch.setenv("VLLM_GFX906_INT4_LINEAR", "1")
+    assert rank_checkpoint._stale(metadata) == ["setting VLLM_GFX906_INT4_LINEAR"]
+
+
+def test_set_files_are_names_the_cache_may_delete(key_dir):
+    named = touch(key_dir / f"{STEM}-rank0-{KEY}-0123456789ab.safetensors")
+    marker = touch(key_dir / f"{STEM}-rank0-{KEY}-0123456789ab.safetensors.verified")
+    safe_unlink(named)
+    safe_unlink(marker)
+    assert not named.exists() and not marker.exists()
 
 
 def written(key_dir: Path, state: dict[str, torch.Tensor]) -> Path:
@@ -346,3 +599,65 @@ def test_a_truncated_file_fails_the_read_instead_of_hanging(key_dir, monkeypatch
     os.truncate(path, path.stat().st_size - 300)
     with pytest.raises(OSError, match="short read"):
         rank_checkpoint._read(path, {name: torch.zeros_like(t) for name, t in saved.items()})
+
+
+def test_a_read_without_o_direct_reads_the_same_bytes(key_dir, monkeypatch):
+    monkeypatch.setattr(rank_checkpoint, "STAGING_BYTES", 8192)
+    generator = torch.Generator().manual_seed(1)
+    saved = {f"t{i}": torch.randn(int(n), generator=generator) for i, n in enumerate((1, 1023, 2048, 5000, 3))}
+    path = written(key_dir, saved)
+    direct, buffered = ({name: torch.zeros_like(t) for name, t in saved.items()} for _ in range(2))
+    rank_checkpoint._read(path, direct)
+    monkeypatch.setattr(rank_checkpoint, "_open_direct", lambda path: None)
+    rank_checkpoint._read(path, buffered)
+    for name, tensor in saved.items():
+        assert torch.equal(direct[name], tensor) and torch.equal(buffered[name], tensor), name
+
+
+def test_staging_starts_on_an_alignment_boundary():
+    staging = rank_checkpoint._aligned_staging(False)
+    assert staging.data_ptr() % rank_checkpoint.DIRECT_ALIGN == 0
+    assert staging.numel() == rank_checkpoint.STAGING_BYTES + 2 * rank_checkpoint.DIRECT_ALIGN
+
+
+def test_a_sample_is_the_whole_of_a_small_tensor_and_fixed_windows_of_a_big_one(monkeypatch):
+    small = torch.arange(10, dtype=torch.float32)
+    assert torch.equal(rank_checkpoint._sample_view("norm.weight", small), small.view(torch.uint8))
+    monkeypatch.setattr(rank_checkpoint, "SAMPLE_SMALL_BYTES", 1024)
+    big = torch.arange(100_000, dtype=torch.float32)
+    sample = rank_checkpoint._sample_view("experts.w13", big)
+    assert sample.shape == (rank_checkpoint.SAMPLE_WINDOWS, rank_checkpoint.SAMPLE_WINDOW_BYTES)
+    assert torch.equal(sample, rank_checkpoint._sample_view("experts.w13", big.clone()))
+    assert not torch.equal(sample, rank_checkpoint._sample_view("experts.w2", big))
+    changed = big.clone()
+    changed.view(torch.uint8)[int(rank_checkpoint._sample_view("experts.w13", big).data_ptr()
+                                  - big.data_ptr())] += 1
+    assert rank_checkpoint._sample_digests({"w": changed}) != rank_checkpoint._sample_digests({"w": big})
+
+
+def test_a_value_that_changes_after_the_read_refuses_the_file(key_dir, monkeypatch):
+    torch.manual_seed(0)
+    built = Toy()
+    plan = Plan(key_dir, STEM, 0, KEY)
+    state = rank_checkpoint._unique_state(built)
+    plan._build(built, state, rank_checkpoint._schema_hash(state), rank_checkpoint.Recording())
+    metadata = rank_checkpoint._metadata(plan.path)
+    assert "samples" in metadata
+    read = rank_checkpoint._read
+
+    def late_init_write(path, state):
+        extras = read(path, state)
+        next(tensor for name, tensor in state.items() if name.endswith("weight")).fill_(1.0)
+        return extras
+
+    monkeypatch.setattr(rank_checkpoint, "_read", late_init_write)
+    fresh = Toy()
+    with pytest.raises(RuntimeError, match="refused"):
+        plan._restore(fresh, rank_checkpoint._unique_state(fresh), json.loads(metadata["fingerprint"]),
+                      json.loads(metadata["samples"]))
+    assert json.loads(plan.refused(0).read_text())["first_differing"][0].startswith("sample:")
+
+
+def test_a_file_without_sample_hashes_is_still_read(key_dir):
+    plan, fresh = build_then_read(key_dir)
+    assert plan.verified.exists() and not plan.refused(0).exists()
