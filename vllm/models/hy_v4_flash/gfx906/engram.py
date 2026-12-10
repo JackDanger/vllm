@@ -33,6 +33,40 @@ logger = init_logger(__name__)
 
 ENGRAM_GROUP = 32
 QUANTIZE_CHUNK_ROWS = 1 << 20
+READ_BYTES = 256 << 20
+STORE_DTYPES = {"U8": torch.uint8, "F16": torch.float16, "F32": torch.float32, "BF16": torch.bfloat16}
+
+
+def read_rows(path: str, first_row: int, targets: dict[str, torch.Tensor]) -> bool:
+    """Reads rows `first_row ..` of each named tensor of a safetensors file straight into its contiguous target,
+    a contiguous byte range each, in `READ_BYTES` pieces dropped from the page cache as they land. Returns False,
+    having read nothing, when a tensor's dtype or row shape differs from its target's, for the caller's
+    converting path. The mmap slices this replaces faulted the store in a page at a time (~10 s of a start).
+    """
+    with open(path, "rb") as f:
+        header_length = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(header_length))
+    base = 8 + header_length
+    spans = []
+    for name, target in targets.items():
+        entry = header[name]
+        if (STORE_DTYPES.get(entry["dtype"]) != target.dtype or tuple(entry["shape"][1:]) != tuple(target.shape[1:])
+                or not target.is_contiguous() or first_row + target.shape[0] > entry["shape"][0]):
+            return False
+        row_bytes = target[0].numel() * target.element_size()
+        spans.append((base + entry["data_offsets"][0] + first_row * row_bytes, target))
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        for position, target in spans:
+            view = memoryview(target.view(-1).view(torch.uint8).numpy())
+            for offset in range(0, len(view), READ_BYTES):
+                size = min(READ_BYTES, len(view) - offset)
+                if os.preadv(descriptor, [view[offset:offset + size]], position + offset) != size:
+                    raise OSError(f"short read of {path} at {position + offset}")
+                os.posix_fadvise(descriptor, position + offset, size, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(descriptor)
+    return True
 
 
 class Int4EngramTable(nn.Module):
@@ -106,6 +140,9 @@ class Int4EngramTable(nn.Module):
         self.allocate()
         assert self.host is not None
         path = os.path.join(os.path.dirname(manifest_path), entry["file"])
+        if read_rows(path, self.vocab_start, dict(zip(("packed", "scale", "min"), self.host))):
+            self._views = None
+            return
         with safe_open(path, "np") as f:
             for name, target in zip(("packed", "scale", "min"), self.host):
                 source = f.get_slice(name)
