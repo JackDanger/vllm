@@ -115,6 +115,7 @@ def _topk_topp_kernel(
     for row_id in tl.range(pid, BATCH_SIZE, num_programs):
         LOGITS_ROW = LOGITS + row_id.to(tl.int64) * LOGITS_STRIDE_0
         BUFFER_ROW = BUFFER + pid * VOCAB_SIZE
+        tl.debug_barrier()
 
         final_pivot = -float("inf")
         duplicate_logit = float("inf")
@@ -183,6 +184,7 @@ def _topk_topp_kernel(
                     num_outliers += tl.sum(outlier_mask)
                     write_pos = tl.where(outlier_mask, cumulative_pos, -1)
                     tl.store(BUFFER_ROW + write_pos, logits_blk, mask=outlier_mask)
+                tl.debug_barrier()
 
                 # If no finite logits exist (all -inf), clamp min to
                 # max so the search converges to -inf (no masking).
@@ -494,6 +496,7 @@ def _topk_topp_kernel(
                                     BUFFER_ROW + write_pos, probs_blk, mask=outlier_mask
                                 )
 
+                            tl.debug_barrier()
                             search_range = tl.cast(num_outliers_2, tl.int32)
                             search_iters = tl.cast(
                                 (num_outliers_2 + BLOCK_SIZE_TRUNC - 1)
@@ -682,6 +685,7 @@ def _topk_topp_kernel(
                     num_outliers += tl.sum(outlier_mask)
                     write_pos = tl.where(outlier_mask, cumulative_pos, -1)
                     tl.store(BUFFER_ROW + write_pos, probs_blk, mask=outlier_mask)
+                tl.debug_barrier()
 
                 max_range = tl.exp(max_logit - max_sample) / sum_exp_logits
                 min_range = tl.exp(min_logit - max_sample) / sum_exp_logits
