@@ -103,6 +103,7 @@ LOCK_DEADLINE_SECONDS = 15 * 60
 DISK_HEADROOM = 1.10
 CHECKSUM_CHUNK = 1 << 24
 STAGING_BYTES = 256 << 20
+DIRECT_ALIGN = 4096
 SYNC_BYTES = 1 << 30
 WALK_DEPTH = 4
 CONFIG_DEPTH = 8
@@ -1101,9 +1102,11 @@ def _read(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]
 
     A reader thread fills two pinned staging buffers in turn with runs of the file of up to
     `STAGING_BYTES` (neighbouring entries share one read) while this thread copies the previous run
-    into the parameters on a side stream, so the disk and the host-to-device copies overlap; each run
-    is dropped from the page cache once read. One synchronous buffer read 1.15 GB/s over four ranks
-    where the NVMe gives 4.4."""
+    into the parameters on a side stream, so the disk and the host-to-device copies overlap. Runs are
+    read with O_DIRECT in `DIRECT_ALIGN`-aligned spans, past the page cache: a start reads four ranks'
+    files beside 32 GiB of pinned Engram tables, and buffered reads under that memory pressure took
+    145-153 s for what O_DIRECT reads in ~25 s (4.4 GB/s over four files; buffered 3.7 GB/s on an idle
+    cache). A file system that refuses O_DIRECT is read buffered."""
     descriptor = os.open(path, os.O_RDONLY)
     try:
         header_length = struct.unpack("<Q", os.pread(descriptor, 8, 0))[0]
@@ -1118,8 +1121,7 @@ def _read(path: Path, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]
             for offset in range(0, end - begin, STAGING_BYTES):
                 size = min(STAGING_BYTES, end - begin - offset)
                 pieces.append((base + begin + offset, size, destination[offset:offset + size]))
-        os.posix_fadvise(descriptor, base, 0, os.POSIX_FADV_SEQUENTIAL)
-        _stream_runs(descriptor, _runs(pieces))
+        _stream_runs(path, descriptor, _runs(pieces))
         extras = {}
         for name, entry in header.items():
             if name.startswith(EXTRA_PREFIX):
@@ -1146,11 +1148,13 @@ def _runs(pieces: list[tuple[int, int, torch.Tensor]]) -> list[tuple[int, int, l
     return runs
 
 
-def _stream_runs(descriptor: int, runs: list[tuple[int, int, list[tuple[int, int, torch.Tensor]]]]) -> None:
+def _stream_runs(path: Path, descriptor: int,
+                 runs: list[tuple[int, int, list[tuple[int, int, torch.Tensor]]]]) -> None:
     """Reads `runs` on a thread into two staging buffers and copies each into its destinations here."""
     pinned = torch.cuda.is_available()
-    staging = [torch.empty(STAGING_BYTES, dtype=torch.uint8, pin_memory=pinned) for _ in range(2)]
+    staging = [_aligned_staging(pinned) for _ in range(2)]
     views = [memoryview(buffer.numpy()) for buffer in staging]
+    direct = _open_direct(path)
     free: queue.Queue = queue.Queue()
     filled: queue.Queue = queue.Queue()
     for slot in range(len(staging)):
@@ -1159,6 +1163,7 @@ def _stream_runs(descriptor: int, runs: list[tuple[int, int, list[tuple[int, int
     failure: list[BaseException] = []
 
     def reader() -> None:
+        nonlocal direct
         try:
             for index, (position, length, _) in enumerate(runs):
                 slot, copied = free.get()
@@ -1166,9 +1171,20 @@ def _stream_runs(descriptor: int, runs: list[tuple[int, int, list[tuple[int, int
                     return
                 if copied is not None:
                     copied.synchronize()
-                if os.preadv(descriptor, [views[slot][:length]], position) != length:
+                shift = position % DIRECT_ALIGN if direct is not None else 0
+                span = -(-(shift + length) // DIRECT_ALIGN) * DIRECT_ALIGN if direct is not None else length
+                try:
+                    got = os.preadv(direct if direct is not None else descriptor, [views[slot][:span]],
+                                    position - shift)
+                except OSError:
+                    if direct is None:
+                        raise
+                    os.close(direct)
+                    direct, shift = None, 0
+                    got = os.preadv(descriptor, [views[slot][:length]], position)
+                if got < shift + length:
                     raise OSError(f"short read of {length} bytes at {position}")
-                filled.put((index, slot))
+                filled.put((index, slot, shift))
         except BaseException as error:
             failure.append(error)
         finally:
@@ -1179,26 +1195,41 @@ def _stream_runs(descriptor: int, runs: list[tuple[int, int, list[tuple[int, int
     stream = torch.cuda.Stream() if pinned else None
     try:
         while (item := filled.get()) is not None:
-            index, slot = item
-            position, length, parts = runs[index]
+            index, slot, shift = item
+            _, _, parts = runs[index]
             with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
                 for start, size, destination in parts:
-                    destination.copy_(staging[slot][start:start + size], non_blocking=True)
+                    destination.copy_(staging[slot][shift + start:shift + start + size], non_blocking=True)
             copied = None
             if stream is not None:
                 copied = torch.cuda.Event()
                 copied.record(stream)
             free.put((slot, copied))
-            os.posix_fadvise(descriptor, position, length, os.POSIX_FADV_DONTNEED)
     finally:
         stop.set()
         for slot in range(len(staging)):
             free.put((slot, None))
         thread.join()
+        if direct is not None:
+            os.close(direct)
         if stream is not None:
             stream.synchronize()
     if failure:
         raise failure[0]
+
+
+def _aligned_staging(pinned: bool) -> torch.Tensor:
+    """`STAGING_BYTES` plus two alignment blocks of staging, starting at a `DIRECT_ALIGN` boundary."""
+    raw = torch.empty(STAGING_BYTES + 3 * DIRECT_ALIGN, dtype=torch.uint8, pin_memory=pinned)
+    skip = -raw.data_ptr() % DIRECT_ALIGN
+    return raw[skip:skip + STAGING_BYTES + 2 * DIRECT_ALIGN]
+
+
+def _open_direct(path: Path) -> int | None:
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECT)
+    except (OSError, AttributeError):
+        return None
 
 
 def _peak_rss_gib() -> float:
