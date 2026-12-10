@@ -146,3 +146,11 @@ def build_dynamic_sd_schedule_lookup(
         )
 
     return dense_schedule
+
+
+def dynamic_draft_limit(lookup: list[int] | None, running: int) -> int | None:
+    """How many draft tokens a request keeps when `running` requests share the next step, from the
+    dense schedule; None when no schedule is configured."""
+    if lookup is None:
+        return None
+    return lookup[min(max(running, 1), len(lookup) - 1)]
