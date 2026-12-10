@@ -810,6 +810,13 @@ class SamplingParams(
         )
 
     def _validate_logprobs(self, model_config: ModelConfig) -> None:
+        if self.prompt_logprobs is not None and envs.VLLM_REJECT_PROMPT_LOGPROBS:
+            raise VLLMValidationError(
+                "This server does not compute prompt logprobs: their full-vocabulary gather per "
+                "prompt chunk can exhaust GPU memory beside other requests",
+                parameter="prompt_logprobs",
+                value=self.prompt_logprobs,
+            )
         max_logprobs = model_config.max_logprobs
         if max_logprobs == -1:
             max_logprobs = model_config.get_vocab_size()
