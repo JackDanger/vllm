@@ -104,6 +104,9 @@ DISK_HEADROOM = 1.10
 CHECKSUM_CHUNK = 1 << 24
 STAGING_BYTES = 256 << 20
 DIRECT_ALIGN = 4096
+SAMPLE_SMALL_BYTES = 1 << 20
+SAMPLE_WINDOWS = 64
+SAMPLE_WINDOW_BYTES = 4096
 SYNC_BYTES = 1 << 30
 WALK_DEPTH = 4
 CONFIG_DEPTH = 8
@@ -364,7 +367,8 @@ class Plan:
         if self.expect_hit:
             metadata = _metadata(self.path) or {}
             if _all_ranks(metadata.get("schema") == schema):
-                self._restore(model, state, json.loads(metadata["fingerprint"]))
+                samples = json.loads(metadata["samples"]) if "samples" in metadata else None
+                self._restore(model, state, json.loads(metadata["fingerprint"]), samples)
                 return
             logger.warning("Rank checkpoint %s has another parameter schema; loading normally and building a "
                            "set beside it", self.path)
@@ -380,7 +384,8 @@ class Plan:
         except OSError as error:
             logger.warning("Rank checkpoint %s not saved: %s", self.path, error)
 
-    def _restore(self, model: nn.Module, state: dict[str, torch.Tensor], expected: dict[str, str]) -> None:
+    def _restore(self, model: nn.Module, state: dict[str, torch.Tensor], expected: dict[str, str],
+                 samples: dict[str, int] | None = None) -> None:
         start = time.perf_counter()
         with _locked(self.key_dir, fcntl.LOCK_SH) as held:
             if not held:
@@ -393,14 +398,19 @@ class Plan:
         identity = _file_identity(self.path)
         already = _marker(self.verified).get("file") == identity
         differing: list[str] = []
-        if not already:
+        if samples is None:
+            logger.info("Rank checkpoint %s predates sample hashes; the values read are not checked", self.path)
+        else:
+            landed = _sample_digests(state)
+            differing = sorted(f"sample:{name}" for name, digest in samples.items() if landed.get(name) != digest)
+        if not already and not differing:
             actual = _fingerprint(model)
             differing = sorted(name for name in expected if expected[name] != actual.get(name))
-            if differing:
-                _write_json(self.refused(self.rank), {
-                    "model_class": type(model).__name__, "rank": self.rank, "key": self.key,
-                    "members_differing": len(differing), "first_differing": differing[:50],
-                    "refused_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        if differing:
+            _write_json(self.refused(self.rank), {
+                "model_class": type(model).__name__, "rank": self.rank, "key": self.key,
+                "members_differing": len(differing), "first_differing": differing[:50],
+                "refused_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         if _all_ranks(not differing):
             if not already:
                 _write_json(self.verified, {"file": identity, "members": len(expected)})
@@ -439,6 +449,7 @@ class Plan:
                            "%.1f GiB free", world, size * world * DISK_HEADROOM / 2**30, self.key_dir, free / 2**30)
             return
         metadata["fingerprint"] = json.dumps(_fingerprint(model), sort_keys=True)
+        metadata["samples"] = json.dumps(_sample_digests(state), sort_keys=True)
         _write(self.path, entries, metadata)
         logger.info("Saved the rank checkpoint %s (%.1f GiB) in %.1f s", self.path, size / 2**30,
                     time.perf_counter() - start)
@@ -951,6 +962,40 @@ def _digest(value, path: str, aliases: dict[tuple, str], depth: int, visiting: s
         return type(value).__name__ + "(" + ",".join(
             f"{name}=" + _digest(item, f"{path}.{name}", aliases, depth + 1, visiting) for name, item in members) + ")"
     return type(value).__name__
+
+
+def _sample_view(name: str, tensor: torch.Tensor) -> torch.Tensor:
+    """The bytes of `tensor` the post-read check hashes: all of them up to `SAMPLE_SMALL_BYTES` (norms, sinks,
+    biases, scales), else `SAMPLE_WINDOWS` windows of `SAMPLE_WINDOW_BYTES` at one stride from an offset the
+    name sets, so a build and a read pick the same bytes."""
+    data = tensor.detach()
+    flat = (data if data.is_contiguous() else data.contiguous()).reshape(-1).view(torch.uint8)
+    size = flat.numel()
+    if size <= SAMPLE_SMALL_BYTES:
+        return flat
+    offset = int(hashlib.sha256(name.encode()).hexdigest()[:8], 16) % SAMPLE_WINDOW_BYTES
+    stride = (size - offset) // SAMPLE_WINDOWS
+    return flat[offset:offset + SAMPLE_WINDOWS * stride].view(SAMPLE_WINDOWS, stride)[:, :SAMPLE_WINDOW_BYTES]
+
+
+def _sample_digests(state: dict[str, torch.Tensor]) -> dict[str, int]:
+    """A digest of every entry's sample, computed where the entry lives and fetched with one sync per device.
+
+    A read checked only that the file is the one built, not what landed in the parameters: a reader whose copies
+    raced model init's writes would pass. This costs ~1 s per rank."""
+    sums: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
+    weights: dict[tuple[torch.device, int], torch.Tensor] = {}
+    for name, tensor in state.items():
+        sample = _sample_view(name, tensor).reshape(-1).to(torch.int64)
+        key = (sample.device, sample.numel())
+        if key not in weights:
+            weights[key] = torch.arange(sample.numel(), device=sample.device, dtype=torch.int64) % 251 + 1
+        sums.setdefault(sample.device, []).append((name, (sample * weights[key]).sum()))
+    digests = {}
+    for entries in sums.values():
+        values = torch.stack([value for _, value in entries]).tolist()
+        digests.update((name, value % (1 << 61)) for (name, _), value in zip(entries, values))
+    return digests
 
 
 def _checksum(tensor: torch.Tensor) -> int:
