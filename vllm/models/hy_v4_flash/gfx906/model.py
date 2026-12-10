@@ -209,10 +209,9 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
                 self.layers[0].self_attn.cache.prefix,
                 hashes,
             )
+        if not self._overlap_confirmed and self._first_eager_prefill(hidden.shape[0]):
+            self._confirm_overlap(hidden.shape[0] // 2, hidden)
         split = self._prefill_split(hidden.shape[0])
-        if split is not None and not self._overlap_confirmed:
-            self._confirm_overlap(split, hidden)
-            split = self._prefill_split(hidden.shape[0])
         if split is None:
             return run_single(self._steps(hidden, positions, hashes))
         first, second = run_halves(
@@ -237,10 +236,22 @@ class HYV4FlashGfx906Model(HYV4FlashModelMixin, nn.Module):
             hidden, (hidden.shape[-1],), self.norm.weight.float(), self.norm.variance_epsilon
         )
 
+    def _first_eager_prefill(self, num_tokens: int) -> bool:
+        """Whether this is an eager step of at least PREFILL_DBO_MIN_TOKENS rows at TP > 1 with a communication
+        stream: the startup profile run's forward is the first, on every rank, before any request."""
+        return (
+            self._comm_stream is not None
+            and num_tokens >= PREFILL_DBO_MIN_TOKENS
+            and get_tensor_model_parallel_world_size() > 1
+            and not torch.cuda.is_current_stream_capturing()
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        )
+
     def _confirm_overlap(self, split: int, hidden: torch.Tensor) -> None:
-        """At the first split prefill, which every rank reaches at the same step, measure whether a half's
-        all-reduce on the communication stream runs beside a GEMM on the main stream, and drop the stream
-        (prefill runs unsplit) on every rank when the worst rank hides less than `DBO_MIN_HIDDEN` of it."""
+        """At the first eager prefill-sized step (the profile run), measure whether a half's all-reduce on the
+        communication stream runs beside a GEMM on the main stream, and drop the stream (prefill runs unsplit)
+        on every rank when the worst rank hides less than `DBO_MIN_HIDDEN` of it. It needs no cache metadata, so
+        it runs before any request is served, and its temporaries count in the profiled peak."""
         self._overlap_confirmed = True
         keep, worst = overlap_verdict(measure_overlap(self._comm_stream, split, hidden.shape[-1], hidden.dtype))
         if keep:
