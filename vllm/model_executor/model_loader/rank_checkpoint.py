@@ -44,11 +44,13 @@ says so loudly. Deletes are confined by `safe_unlink`: regular files directly in
 directory of `/models/_cache`, named like a cache file, a verified marker or a temporary file.
 """
 
+import ast
 import contextlib
 import fcntl
 import hashlib
 import importlib
 import importlib.metadata
+import itertools
 import json
 import marshal
 import os
@@ -83,6 +85,8 @@ LOCK = ".lock"
 EXTRA_PREFIX = "__extra__."
 ENV_FINGERPRINT = "VLLM_WEIGHT_FINGERPRINT"
 _MODULE_FILES: dict[str, types.ModuleType] = {}
+_UNIMPORTABLE: set[str] = set()
+NONE_SUBSET_NAMES = 6
 CODE_SCOPE = "vllm-tree:load_weights+weight-init:constants"
 WEIGHT_CODE = re.compile(r"weight|loader|mapping|mapper", re.IGNORECASE)
 STALE_TEMP_SECONDS = 4 * 3600
@@ -496,7 +500,8 @@ def _code_digests(codes: set[types.CodeType]) -> dict[str, str]:
         key = f"{path}::{code.co_qualname}"
         module = _module_of(path)
         current = _lookup(module, code.co_qualname) if module is not None else None
-        digests[key] = (_code_digest(code, vars(module), CODE_SCOPE) if current is code
+        nested = module is not None and current is None and "<locals>" in code.co_qualname.split(".")
+        digests[key] = (_code_digest(code, vars(module), CODE_SCOPE) if current is code or nested
                         else "file:" + _file_digest(path))
     return digests
 
@@ -523,20 +528,115 @@ def _stale_code(metadata: dict[str, str]) -> list[str]:
     """The recorded functions or files (file-level metadata) whose code changed since the build."""
     if "code" in metadata:
         scope = metadata.get("code_scope")
-        return sorted(key for key, digest in json.loads(metadata["code"]).items()
-                      if _keyed(key, scope) and not _code_matches(key, digest, scope))
+        recorded = json.loads(metadata["code"])
+        return sorted(key for key, digest in recorded.items()
+                      if _keyed(key, scope) and not _covered_by_enclosing(key, digest, recorded)
+                      and not _code_matches(key, digest, scope))
     return sorted(source for source, digest in json.loads(metadata["files"]).items()
                   if source not in UNCHECKED_SOURCES
                   and (not os.path.isfile(source) or _file_digest(source) != digest))
 
 
+def _covered_by_enclosing(key: str, digest: str, recorded: dict[str, str]) -> bool:
+    """A whole-file record of nested code (`f.<locals>.<genexpr>`, written before nested code had its own
+    digest) is checked through its enclosing function's record, whose bytecode digest contains it."""
+    path, qualname = key.split("::", 1)
+    if not digest.startswith("file:") or ".<locals>." not in qualname:
+        return False
+    enclosing = f"{path}::{qualname.split('.<locals>.', 1)[0]}"
+    return enclosing in recorded and not recorded[enclosing].startswith("file:")
+
+
 def _code_matches(key: str, recorded: str, scope: str | None) -> bool:
-    if _current_code_digest(key, recorded, scope) == recorded:
+    """Whether a recorded function still has its recorded digest. A file built before `CODE_SCOPE` hashed
+    every plain global, and a singleton that is None before distributed init (`_current_vllm_config`) was an
+    object at build, while another (`_current_prefix`) was None then too: such a record matches when some
+    subset of the globals that are None now, at most `NONE_SUBSET_NAMES` of them, was left out."""
+    path, qualname = key.split("::", 1)
+    if path in UNCHECKED_SOURCES:
         return True
-    return scope != CODE_SCOPE and _current_code_digest(key, recorded, scope, skip_none=True) == recorded
+    if not os.path.isfile(path):
+        return False
+    if recorded.startswith("file:"):
+        return "file:" + _file_digest(path) == recorded
+    candidates = _current_codes(path, qualname)
+    if not candidates:
+        return False
+    if any(_code_digest(code, module_globals, scope) == recorded for code, module_globals in candidates):
+        return True
+    if scope == CODE_SCOPE:
+        return False
+    code, module_globals = candidates[0]
+    unset = [name for name in sorted(_names(code)) if name in module_globals and module_globals[name] is None]
+    if len(unset) <= NONE_SUBSET_NAMES:
+        for size in range(1, len(unset) + 1):
+            for dropped in itertools.combinations(unset, size):
+                kept = {name: value for name, value in module_globals.items() if name not in dropped}
+                if _code_digest(code, kept, scope) == recorded:
+                    return True
+    return bool(_per_process_globals(code, module_globals))
 
 
-def _current_code_digest(key: str, recorded: str, scope: str | None = None, skip_none: bool = False) -> str | None:
+def _per_process_globals(code: types.CodeType, module_globals: dict) -> list[str]:
+    """The lower-case plain globals a function names (`_init_trace`, a traceback of where the platform was
+    first resolved): a file built before `CODE_SCOPE` hashed their build-time values, which no later process
+    can reproduce, so such a record is accepted unverified rather than missing on every start."""
+    return [name for name in sorted(_names(code)) if name in module_globals and module_globals[name] is not None
+            and _plain(module_globals[name]) and not _constant_name(name) and not name.startswith("__")]
+
+
+def _current_code(path: str, qualname: str) -> tuple[types.CodeType | None, dict]:
+    candidates = _current_codes(path, qualname)
+    return candidates[0] if candidates else (None, {})
+
+
+def _current_codes(path: str, qualname: str) -> list[tuple[types.CodeType, dict]]:
+    """The function as the running process has it; or, for nested code (`<locals>`) that cannot be looked up
+    by name, every code object of that qualified name in its compiled source; or, when its module cannot be
+    imported here (a CPU-only check of a module that queries the GPU on import), the same from its source
+    with the module-level literal assignments as its globals."""
+    module = _module_of(path)
+    code = _lookup(module, qualname) if module is not None else None
+    if code is not None:
+        return [(code, vars(module))]
+    try:
+        source = Path(path).read_text()
+        compiled = compile(source, path, "exec", dont_inherit=True)
+    except (OSError, SyntaxError, ValueError):
+        return []
+    module_globals = vars(module) if module is not None else _literal_globals(source)
+    return [(found, module_globals) for found in _find_codes(compiled, qualname)]
+
+
+def _find_codes(code: types.CodeType, qualname: str) -> list[types.CodeType]:
+    found = []
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            if const.co_qualname == qualname:
+                found.append(const)
+            found.extend(_find_codes(const, qualname))
+    return found
+
+
+def _literal_globals(source: str) -> dict:
+    values: dict = {}
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                try:
+                    values[target.id] = ast.literal_eval(value)
+                except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                    values.pop(target.id, None)
+    return values
+
+
+def _current_code_digest(key: str, recorded: str, scope: str | None = None) -> str | None:
     path, qualname = key.split("::", 1)
     if path in UNCHECKED_SOURCES:
         return recorded
@@ -544,9 +644,8 @@ def _current_code_digest(key: str, recorded: str, scope: str | None = None, skip
         return None
     if recorded.startswith("file:"):
         return "file:" + _file_digest(path)
-    module = _module_of(path)
-    code = _lookup(module, qualname) if module is not None else None
-    return _code_digest(code, vars(module), scope, skip_none) if code is not None else None
+    code, module_globals = _current_code(path, qualname)
+    return _code_digest(code, module_globals, scope) if code is not None else None
 
 
 def _module_of(path: str) -> types.ModuleType | None:
@@ -561,6 +660,8 @@ def _module_of(path: str) -> types.ModuleType | None:
         module = _MODULE_FILES.get(real)
     if module is not None:
         return module
+    if real in _UNIMPORTABLE:
+        return None
     for root in sorted(SOURCE_ROOTS, key=len, reverse=True):
         base = os.path.dirname(root) if root == SOURCE_ROOTS[0] or os.path.basename(root) == "vllm" else root
         if real.startswith(os.path.realpath(base) + os.sep):
@@ -568,6 +669,7 @@ def _module_of(path: str) -> types.ModuleType | None:
             try:
                 return importlib.import_module(name)
             except Exception:
+                _UNIMPORTABLE.add(real)
                 return None
     return None
 
@@ -605,19 +707,17 @@ def _plain(value) -> bool:
     return isinstance(value, (tuple, frozenset)) and all(_plain(item) for item in value)
 
 
-def _code_digest(code: types.CodeType, module_globals: dict, scope: str | None = None,
-                 skip_none: bool = False) -> str:
+def _code_digest(code: types.CodeType, module_globals: dict, scope: str | None = None) -> str:
     """Bytecode without line numbers, plus the plain module globals it names. In `CODE_SCOPE` files only
     constants: UPPER_CASE names whose value is plain and not None, since a lower-case global can change per
     process and an unset singleton (`_TP`) is None before distributed init but an object at load time. Files
-    built before that named every plain global and are compared the way they were built (`skip_none` drops
-    the globals that are None now, for a check that runs before distributed init)."""
+    built before that named every plain global and are compared the way they were built (`_code_matches`)."""
     digest = hashlib.sha256(marshal.dumps(_normalized(code)))
     for name in sorted(_names(code)):
         if scope == CODE_SCOPE and not _constant_name(name):
             continue
         value = module_globals.get(name)
-        if (scope == CODE_SCOPE or skip_none) and value is None:
+        if scope == CODE_SCOPE and value is None:
             continue
         if name in module_globals and _plain(value):
             digest.update(f"{name}={value!r}".encode())
