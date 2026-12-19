@@ -241,10 +241,10 @@ class MistralLarge5ForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
-        if vllm_config.cache_config.enable_prefix_caching:
+        if vllm_config.cache_config.mamba_cache_mode == "all":
             raise ValueError(
-                "Mistral Large 5 on gfx906 keeps no per-block GDP state: "
-                "serve with --no-enable-prefix-caching"
+                "Mistral Large 5 on gfx906 checkpoints GDP state only at aligned blocks: "
+                "serve prefix caching with --mamba-cache-mode align"
             )
         if vllm_config.model_config.dtype != torch.float16:
             raise ValueError("Mistral Large 5 on gfx906 runs --dtype float16")
