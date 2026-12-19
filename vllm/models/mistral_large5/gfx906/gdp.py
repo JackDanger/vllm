@@ -13,14 +13,13 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.models.mistral_large5.gfx906.bf16_gemv import bf16_linear
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
-from vllm.third_party.flash_linear_attention.ops import (
-    chunk_gated_delta_rule,
-    fused_recurrent_gated_delta_rule,
-)
+from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
+from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 
@@ -43,6 +42,65 @@ def gdp_state_shape(config, tp_size: int) -> tuple[tuple[int, int], tuple[int, i
 
 
 GDP_STATE_DTYPES = (torch.float16, torch.float32)
+DECODE_BLOCK_V = 16
+SOFTPLUS_THRESHOLD = 20.0
+L2NORM_EPS = 1e-6
+
+
+@triton.jit
+def _gdp_decode_kernel(
+    mixed_ptr, decay_ptr, beta_ptr, a_log_ptr, dt_bias_ptr, state_ptr, indices_ptr, out_ptr,
+    mixed_stride, decay_stride, beta_stride, state_stride, out_stride, scale, lower_bound,
+    HEADS: tl.constexpr, UPDATES: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BV: tl.constexpr,
+    HAS_LOWER_BOUND: tl.constexpr, SOFTPLUS_THRESHOLD: tl.constexpr, EPS: tl.constexpr,
+):
+    block = tl.program_id(0)
+    token = tl.program_id(1) // HEADS
+    head = tl.program_id(1) % HEADS
+    values = block * BV + tl.arange(0, BV)
+    keys = tl.arange(0, K)
+    out = out_ptr + token * out_stride + head * V + values
+    state_index = tl.load(indices_ptr + token).to(tl.int64)
+    if state_index <= 0:
+        tl.store(out, tl.zeros((BV,), tl.float32))
+        return
+    state = state_ptr + state_index * state_stride + head * V * K + values[:, None] * K + keys[None, :]
+    h = tl.load(state)
+    row = mixed_ptr + token * mixed_stride
+    x = tl.load(decay_ptr + token * decay_stride + head) + tl.load(dt_bias_ptr + head)
+    softplus = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+    g = -tl.exp(tl.load(a_log_ptr + head)) * softplus
+    if HAS_LOWER_BOUND:
+        g = tl.maximum(g, lower_bound)
+    h *= tl.exp(g)
+    for update in tl.static_range(UPDATES):
+        k = tl.load(row + HEADS * K + (head * UPDATES + update) * K + keys).to(tl.float32)
+        k = k / tl.sqrt(tl.sum(k * k) + EPS)
+        v = tl.load(row + HEADS * K * (1 + UPDATES) + (head * UPDATES + update) * V + values).to(tl.float32)
+        beta = tl.sigmoid(tl.load(beta_ptr + token * beta_stride + head * UPDATES + update))
+        v = (v - tl.sum(h * k[None, :], 1)) * beta
+        h += v[:, None] * k[None, :]
+    q = tl.load(row + head * K + keys).to(tl.float32)
+    q = q / tl.sqrt(tl.sum(q * q) + EPS) * scale
+    tl.store(out, tl.sum(h * q[None, :], 1))
+    tl.store(state, h)
+
+
+def gdp_decode(mixed, decay, beta_logits, a_log, dt_bias, state, indices, out, updates, lower_bound):
+    tokens, heads, v_dim = out.shape
+    k_dim = state.shape[-1]
+    if mixed.stride(1) != 1:
+        mixed = mixed.contiguous()
+    assert decay.stride(1) == 1 and beta_logits.stride(1) == 1 and out.is_contiguous()
+    assert state.dtype == torch.float32 and state.stride(-1) == 1 and v_dim % DECODE_BLOCK_V == 0
+    _gdp_decode_kernel[(v_dim // DECODE_BLOCK_V, tokens * heads)](
+        mixed, decay, beta_logits, a_log, dt_bias, state, indices, out,
+        mixed.stride(0), decay.stride(0), beta_logits.stride(0), state.stride(0), out.stride(0),
+        k_dim**-0.5, float(lower_bound if lower_bound is not None else 0.0),
+        HEADS=heads, UPDATES=updates, K=k_dim, V=v_dim, BV=DECODE_BLOCK_V,
+        HAS_LOWER_BOUND=lower_bound is not None, SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD, EPS=L2NORM_EPS,
+        num_warps=1,
+    )
 
 
 def expand_householder_updates(q, k, v, g, beta):
@@ -88,7 +146,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             hidden, total, bias=False, prefix=f"{prefix}.wqkv_gate"
         )
         self.w_decay_beta = nn.Parameter(
-            torch.empty(self.local_heads * (1 + self.updates), hidden, dtype=torch.float32),
+            torch.empty(self.local_heads * (1 + self.updates), hidden, dtype=torch.bfloat16),
             requires_grad=False,
         )
         self.conv_weight = nn.Parameter(
@@ -144,7 +202,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         mixed, gate = projected.split(
             [self.q_dim + self.k_dim + self.v_dim, self.out_dim], dim=-1
         )
-        decay_beta = F.linear(hidden_states.float(), self.w_decay_beta)
+        decay_beta = bf16_linear(hidden_states, self.w_decay_beta)
         decay, beta = decay_beta.split(
             [self.local_heads, self.local_heads * self.updates], dim=-1
         )
@@ -173,7 +231,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         tokens = metadata.num_actual_tokens
         mixed = mixed[:tokens]
         decay = decay[:tokens]
-        beta_logits = beta_logits[:tokens].unflatten(-1, (self.local_heads, self.updates))
+        beta_logits = beta_logits[:tokens]
         conv_state = self.kv_cache[0] if is_conv_state_dim_first() else self.kv_cache[0].transpose(-1, -2)
         ssm_state = self.kv_cache[1]
         state_indices = metadata.non_spec_state_indices_tensor
@@ -200,29 +258,15 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 conv_state_indices=state_indices[:tokens],
                 validate_data=True,
             )
-        q, k, v = self.split_qkv(mixed)
-        g, beta = self.gates(decay, beta_logits)
         decodes = metadata.num_decode_tokens
         if decodes:
-            eq, ek, ev, eg, ebeta = expand_householder_updates(
-                q[:decodes], k[:decodes], v[:decodes], g[:decodes], beta[:decodes]
+            gdp_decode(
+                mixed[:decodes], decay[:decodes], beta_logits[:decodes], self.A_log, self.dt_bias, ssm_state,
+                state_indices[:decodes], output[:decodes], self.updates, self.decay_lower_bound,
             )
-            out, _ = fused_recurrent_gated_delta_rule(
-                q=eq,
-                k=ek,
-                v=ev,
-                g=eg,
-                beta=ebeta,
-                initial_state=ssm_state,
-                inplace_final_state=True,
-                cu_seqlens=query_start_loc[: decodes + 1] * self.updates,
-                ssm_state_indices=state_indices[:decodes]
-                .view(decodes, -1)
-                .repeat_interleave(self.updates, dim=1),
-                use_qk_l2norm_in_kernel=True,
-            )
-            output[:decodes] = last_update_rows(out, self.updates)
         if metadata.num_prefills:
+            q, k, v = self.split_qkv(mixed)
+            g, beta = self.gates(decay, beta_logits.unflatten(-1, (self.local_heads, self.updates)))
             indices = metadata.prefill_state_indices
             initial_state = ssm_state[indices]
             initial_state[~metadata.prefill_has_initial_state] = 0

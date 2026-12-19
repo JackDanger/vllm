@@ -21,6 +21,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
+from vllm.models.mistral_large5.gfx906.bf16_gemv import Bf16HeadMethod, bf16_linear
 from vllm.models.mistral_large5.gfx906.gdp import (
     GDP_STATE_DTYPES,
     MistralGDPAttention,
@@ -32,6 +33,7 @@ from vllm.models.mistral_large5.layer_pattern import blocks_of_sublayers
 from vllm.sequence import IntermediateTensors
 
 OUTPUT_DOWNSCALE = 1.0 / 32.0
+HOST_ALL_REDUCE_FP16_ELEMENTS = 32 * 3072
 MXFP8_MAX = 448.0
 
 
@@ -63,22 +65,35 @@ def fp32_param(*shape: int) -> nn.Parameter:
     return nn.Parameter(torch.empty(*shape, dtype=torch.float32), requires_grad=False)
 
 
+def bf16_param(*shape: int) -> nn.Parameter:
+    return nn.Parameter(torch.empty(*shape, dtype=torch.bfloat16), requires_grad=False)
+
+
+def host_reducible(tokens: int, width: int) -> bool:
+    return tokens * width * 2 <= HOST_ALL_REDUCE_FP16_ELEMENTS
+
+
 class WideConnection(nn.Module):
     def __init__(self, streams: int, max_forget: float, writes: bool) -> None:
         super().__init__()
         self.read_logit = fp32_param(streams)
         self.max_forget = max_forget
+        self.writes = writes
         if writes:
             self.write_logit = fp32_param(streams)
             self.retention_logit = fp32_param(streams)
 
+    def prepare(self) -> None:
+        self.read_weight = self.read_logit.sigmoid()
+        if self.writes:
+            self.write_weight = (2 * self.write_logit.sigmoid())[:, None]
+            self.retention = (1 - self.max_forget * torch.sigmoid(-self.retention_logit))[:, None]
+
     def read(self, streams: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("s,tsh->th", self.read_logit.sigmoid(), streams)
+        return torch.einsum("s,tsh->th", self.read_weight, streams)
 
     def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
-        write = 2 * self.write_logit.sigmoid()
-        retention = 1 - self.max_forget * torch.sigmoid(-self.retention_logit)
-        return streams * retention[:, None] + update.float()[:, None, :] * write[:, None]
+        return streams * self.retention + update.float()[:, None, :] * self.write_weight
 
 
 class ClampedReLU2FFN(nn.Module):
@@ -107,11 +122,12 @@ class LatentMoE(nn.Module):
         self.routed_scale = config.routed_scaling_factor
         self.clamp = config.activation_tanh_clamp_scale
         self.eps = config.rms_norm_eps
-        self.gate = fp32_param(experts, hidden)
+        self.experts = experts
+        self.latent = latent
+        self.gate_down = bf16_param(experts + latent, hidden)
         self.router_biases = fp32_param(experts)
-        self.down_proj = fp32_param(latent, hidden)
         self.latent_norm = fp32_param(latent)
-        self.up_proj = fp32_param(hidden, latent)
+        self.up_proj = bf16_param(hidden, latent)
         u8 = dict(dtype=torch.uint8)
         self.w1 = nn.Parameter(torch.empty(experts, intermediate, latent // 2, **u8), requires_grad=False)
         self.w1_scale = nn.Parameter(torch.empty(experts, intermediate, latent // 32, **u8), requires_grad=False)
@@ -121,22 +137,19 @@ class LatentMoE(nn.Module):
             hidden, config.moe_intermediate_size, self.clamp, f"{prefix}.shared"
         )
 
-    def route(self, shortcut: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        scores = F.linear(shortcut, self.gate).sigmoid()
+    def routed_partial(self, shortcut: torch.Tensor) -> torch.Tensor:
+        logits, latent = bf16_linear(shortcut, self.gate_down).split([self.experts, self.latent], dim=-1)
+        scores = logits.sigmoid()
         topk_ids = (scores + self.router_biases).topk(self.top_k, dim=-1).indices
         weights = scores.gather(1, topk_ids)
         weights = weights / weights.sum(dim=-1, keepdim=True) * self.routed_scale
-        return topk_ids.to(torch.int32), weights
-
-    def forward(self, shortcut: torch.Tensor, ffn_input: torch.Tensor) -> torch.Tensor:
-        topk_ids, weights = self.route(shortcut)
-        latent = F.linear(shortcut, self.down_proj)
-        routed = mxfp4_latent_experts(
-            latent, topk_ids, weights, self.w1, self.w1_scale, self.w2, self.w2_scale, self.clamp
+        return mxfp4_latent_experts(
+            latent, topk_ids.to(torch.int32), weights, self.w1, self.w1_scale, self.w2, self.w2_scale,
+            self.clamp,
         )
-        routed = tensor_model_parallel_all_reduce(routed)
-        routed = F.linear(rms_norm(routed, self.latent_norm, self.eps), self.up_proj)
-        return routed + self.shared(ffn_input)
+
+    def update(self, routed: torch.Tensor, ffn_input: torch.Tensor) -> torch.Tensor:
+        return bf16_linear(rms_norm(routed, self.latent_norm, self.eps), self.up_proj) + self.shared(ffn_input)
 
 
 class Block(nn.Module):
@@ -171,23 +184,32 @@ class Block(nn.Module):
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         mixer_input = rms_norm(self.mixer_connection.read(streams), self.mixer_norm, self.eps)
-        if self.ffn_type == "moe":
-            shortcut = rms_norm(
-                self.shortcut_connection.read(streams), self.shortcut_norm, self.eps
-            )
         mixed = self.mixer(mixer_input.to(torch.float16))
-        streams = self.mixer_connection.write(
-            streams, row_parallel_fp32(self.mixer.o_proj, mixed)
-        )
+        if self.ffn_type == "moe":
+            return self.moe_forward(streams, mixed)
+        streams = self.mixer_connection.write(streams, row_parallel_fp32(self.mixer.o_proj, mixed))
         if self.ffn_type == "none":
             return streams
         ffn_input = rms_norm(self.ffn_connection.read(streams), self.ffn_norm, self.eps)
-        ffn_input = ffn_input.to(torch.float16)
-        if self.ffn_type == "moe":
-            update = self.ffn(shortcut, ffn_input)
+        return self.ffn_connection.write(streams, self.ffn(ffn_input.to(torch.float16)))
+
+    def moe_forward(self, streams: torch.Tensor, mixed: torch.Tensor) -> torch.Tensor:
+        shortcut = rms_norm(self.shortcut_connection.read(streams), self.shortcut_norm, self.eps)
+        routed = self.ffn.routed_partial(shortcut)
+        o_proj = self.mixer.o_proj
+        if host_reducible(streams.shape[0], o_proj.output_size + routed.shape[1]):
+            partial = o_proj.quant_method.apply(
+                o_proj, (mixed.float() * OUTPUT_DOWNSCALE).to(o_proj.weight.dtype)
+            )
+            reduced = tensor_model_parallel_all_reduce(torch.cat([partial.float(), routed], dim=-1))
+            mixer_update, routed = reduced.split([o_proj.output_size, routed.shape[1]], dim=-1)
+            mixer_update = mixer_update / OUTPUT_DOWNSCALE
         else:
-            update = self.ffn(ffn_input)
-        return self.ffn_connection.write(streams, update)
+            mixer_update = row_parallel_fp32(o_proj, mixed)
+            routed = tensor_model_parallel_all_reduce(routed)
+        streams = self.mixer_connection.write(streams, mixer_update)
+        ffn_input = rms_norm(self.ffn_connection.read(streams), self.ffn_norm, self.eps)
+        return self.ffn_connection.write(streams, self.ffn.update(routed, ffn_input.to(torch.float16)))
 
 
 class MistralLarge5Model(nn.Module):
@@ -231,8 +253,9 @@ class MistralLarge5ForCausalLM(nn.Module, HasInnerState, IsHybrid):
         self.tp_size = get_tensor_model_parallel_world_size()
         self.model = MistralLarge5Model(vllm_config, "model")
         self.lm_head = ParallelLMHead(
-            config.vocab_size, config.hidden_size, params_dtype=torch.float32, prefix="lm_head"
+            config.vocab_size, config.hidden_size, params_dtype=torch.bfloat16, prefix="lm_head"
         )
+        self.lm_head.quant_method = Bf16HeadMethod()
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.blocks = blocks_of_sublayers(config.hybrid_layer_pattern)
 
@@ -295,6 +318,9 @@ class CheckpointLoader:
         missing = set(self.params) - self.loaded
         if missing:
             raise ValueError(f"{len(missing)} parameters not loaded, e.g. {sorted(missing)[:5]}")
+        for module in self.model.modules():
+            if isinstance(module, WideConnection):
+                module.prepare()
         return self.loaded
 
     def put(self, name: str, value: torch.Tensor) -> None:
@@ -485,11 +511,11 @@ class CheckpointLoader:
             target = ffn if rest.startswith("ffn.") else f"{ffn}.shared"
             self.put_rows(f"{target}.w2.weight", tensor, dim=1)
         elif rest == "gate.weight":
-            self.put(f"{ffn}.gate", tensor)
+            self.put_replicated_part(f"{ffn}.gate_down", tensor, 0)
         elif rest == "router_biases":
             self.put(f"{ffn}.router_biases", tensor)
         elif rest == "routed_expert_down_proj.weight":
-            self.put(f"{ffn}.down_proj", tensor)
+            self.put_replicated_part(f"{ffn}.gate_down", tensor, self.params[f"{ffn}.router_biases"].shape[0])
         elif rest == "routed_expert_up_proj.weight":
             self.put(f"{ffn}.up_proj", tensor)
         elif rest == "routed_expert_norm.weight":

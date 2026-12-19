@@ -52,8 +52,10 @@ def _trap(x):
 
 
 @triton.jit
-def _checksum(v):
-    return tl.sum(v.to(tl.int16, bitcast=True).to(tl.int32), axis=0).to(tl.int64)
+def _word_sums(parts, axis: tl.constexpr, IS_FP32: tl.constexpr):
+    if IS_FP32:
+        return tl.sum(parts.to(tl.int32, bitcast=True).to(tl.int64), axis=axis)
+    return tl.sum(parts.to(tl.int16, bitcast=True).to(tl.int32), axis=axis).to(tl.int64)
 
 
 @triton.jit
@@ -72,7 +74,8 @@ def _atomic_read(slot_ptr, block, n, BLOCK: tl.constexpr):
 def _host_all_reduce_kernel(inp_ptr, out_ptr, data_ptr, flag_ptr, epoch_ptr, retries_ptr, n, rank,
                                      WORLD: tl.constexpr, WORLD_POW2: tl.constexpr, MAX_ELEMS: tl.constexpr,
                                      MAX_BLOCKS: tl.constexpr, FLAG_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
-                                     SPIN_LIMIT: tl.constexpr, RETRY_LIMIT: tl.constexpr):
+                                     SPIN_LIMIT: tl.constexpr, RETRY_LIMIT: tl.constexpr,
+                                     IS_FP32: tl.constexpr = False):
     block = tl.program_id(0)
     epoch = tl.load(epoch_ptr + block) + 1
     offs = block * BLOCK + tl.arange(0, BLOCK)
@@ -82,7 +85,7 @@ def _host_all_reduce_kernel(inp_ptr, out_ptr, data_ptr, flag_ptr, epoch_ptr, ret
     tl.store(slots + rank * MAX_ELEMS + offs, mine, mask=mask, cache_modifier=".wt")
     tag = epoch & 0xFFFFFFFF
     parity = epoch & 1
-    word = (tag << 32) | (_checksum(mine) & 0xFFFFFFFF)
+    word = (tag << 32) | (_word_sums(mine, 0, IS_FP32) & 0xFFFFFFFF)
     tl.atomic_xchg(flag_ptr + (rank * MAX_BLOCKS + block) * FLAG_STRIDE + parity, word,
                    sem="release", scope="sys")
     peers = tl.arange(0, WORLD_POW2)
@@ -102,19 +105,25 @@ def _host_all_reduce_kernel(inp_ptr, out_ptr, data_ptr, flag_ptr, epoch_ptr, ret
     rows = slots + peers[:, None] * MAX_ELEMS + offs[None, :]
     row_mask = peer_mask[:, None] & mask[None, :]
     parts = tl.load(rows, mask=row_mask, other=0.0, cache_modifier=".cv")
-    sums = tl.sum(parts.to(tl.int16, bitcast=True).to(tl.int32), axis=1).to(tl.int64)
+    sums = _word_sums(parts, 1, IS_FP32)
     bad = ((sums & 0xFFFFFFFF) != want) & peer_mask
     tries = 0
     while (tl.sum(bad.to(tl.int32), axis=0) > 0) & (tries < RETRY_LIMIT):
         tl.atomic_add(retries_ptr, 1)
-        pairs = block * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
-        words = (slots.to(tl.pointer_type(tl.int32)) + peers[:, None] * (MAX_ELEMS // 2) + pairs[None, :])
-        v = tl.atomic_add(words, tl.zeros((WORLD_POW2, BLOCK // 2), dtype=tl.int32),
-                          mask=peer_mask[:, None] & (pairs * 2 < n)[None, :], sem="acquire", scope="sys")
-        low = (v & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
-        high = ((v >> 16) & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
-        parts = tl.where(row_mask, tl.reshape(tl.join(low, high), (WORLD_POW2, BLOCK)), 0.0)
-        sums = tl.sum(parts.to(tl.int16, bitcast=True).to(tl.int32), axis=1).to(tl.int64)
+        if IS_FP32:
+            words = slots.to(tl.pointer_type(tl.int32)) + peers[:, None] * MAX_ELEMS + offs[None, :]
+            v = tl.atomic_add(words, tl.zeros((WORLD_POW2, BLOCK), dtype=tl.int32), mask=row_mask,
+                              sem="acquire", scope="sys")
+            parts = tl.where(row_mask, v.to(tl.float32, bitcast=True), 0.0)
+        else:
+            pairs = block * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
+            words = (slots.to(tl.pointer_type(tl.int32)) + peers[:, None] * (MAX_ELEMS // 2) + pairs[None, :])
+            v = tl.atomic_add(words, tl.zeros((WORLD_POW2, BLOCK // 2), dtype=tl.int32),
+                              mask=peer_mask[:, None] & (pairs * 2 < n)[None, :], sem="acquire", scope="sys")
+            low = (v & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
+            high = ((v >> 16) & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
+            parts = tl.where(row_mask, tl.reshape(tl.join(low, high), (WORLD_POW2, BLOCK)), 0.0)
+        sums = _word_sums(parts, 1, IS_FP32)
         bad = ((sums & 0xFFFFFFFF) != want) & peer_mask
         tries += 1
     if tl.sum(bad.to(tl.int32), axis=0) > 0:
@@ -181,22 +190,25 @@ class HostAllReduce:
             device_address = _map_into_device(host_address, size)
             self.epochs = torch.zeros(MAX_BLOCKS, dtype=torch.int64, device=device)
         self._data = _DevicePointer(device_address, torch.float16)
+        self._data32 = _DevicePointer(device_address, torch.float32)
         self._flags = _DevicePointer(device_address + data_bytes, torch.int64)
         self.retries = _RETRIES.setdefault(device.index, torch.zeros(1, dtype=torch.int64, device=device))
 
     def should_use(self, inp: torch.Tensor) -> bool:
-        return inp.dtype == torch.float16 and inp.is_contiguous() and inp.numel() <= MAX_ELEMS
+        limit = {torch.float16: MAX_ELEMS, torch.float32: MAX_ELEMS // 2}.get(inp.dtype, 0)
+        return inp.is_contiguous() and inp.numel() <= limit
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
         logger.info_once("gfx906 fast path: host-memory all-reduce for TP collectives up to %d elements",
                          MAX_ELEMS)
         out = torch.empty_like(inp)
         n = inp.numel()
+        is_fp32 = inp.dtype == torch.float32
         _host_all_reduce_kernel[(triton.cdiv(n, BLOCK),)](
-            inp, out, self._data, self._flags, self.epochs, self.retries, n, self.rank,
-            WORLD=self.world_size, WORLD_POW2=triton.next_power_of_2(self.world_size), MAX_ELEMS=MAX_ELEMS,
-            MAX_BLOCKS=MAX_BLOCKS, FLAG_STRIDE=FLAG_STRIDE, BLOCK=BLOCK, SPIN_LIMIT=SPIN_LIMIT,
-            RETRY_LIMIT=RETRY_LIMIT, num_warps=1,
+            inp, out, self._data32 if is_fp32 else self._data, self._flags, self.epochs, self.retries, n,
+            self.rank, WORLD=self.world_size, WORLD_POW2=triton.next_power_of_2(self.world_size),
+            MAX_ELEMS=MAX_ELEMS // 2 if is_fp32 else MAX_ELEMS, MAX_BLOCKS=MAX_BLOCKS, FLAG_STRIDE=FLAG_STRIDE,
+            BLOCK=BLOCK, SPIN_LIMIT=SPIN_LIMIT, RETRY_LIMIT=RETRY_LIMIT, IS_FP32=is_fp32, num_warps=1,
         )
         return out
 

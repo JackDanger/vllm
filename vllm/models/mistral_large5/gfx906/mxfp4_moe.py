@@ -9,6 +9,10 @@ from vllm.triton_utils import tl, triton
 
 GROUP = 32
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+MAX_DECODE_PAIRS = 160
+DECODE_BLOCK_N = 16
+DECODE_BLOCK_K = 256
+E2M1_AS_FP16_EXPONENT_SHIFT = 14.0
 
 
 def e2m1_table(device: torch.device | str = "cpu") -> torch.Tensor:
@@ -109,6 +113,100 @@ def _mxfp4_moe_kernel(
     )
 
 
+@triton.jit
+def _dot2(a, b, c):
+    return tl.inline_asm_elementwise(
+        "v_dot2_f32_f16 $0, $1, $2, $3", "=v,v,v,v", [a, b, c], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def _e2m1_byte_as_fp16_pair(byte):
+    return ((byte & 0x7) << 9) | ((byte & 0x8) << 12) | ((byte & 0x70) << 21) | ((byte & 0x80) << 24)
+
+
+@triton.jit
+def _clamped_relu2_fp16(x, CLAMP: tl.constexpr):
+    clamped = CLAMP * (2.0 * tl.sigmoid(2.0 * x / CLAMP) - 1.0)
+    return tl.maximum(clamped, 0.0) * tl.maximum(clamped, 0.0)
+
+
+@triton.jit
+def _activated_pairs(pairs, CLAMP: tl.constexpr):
+    low = (pairs & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+    high = ((pairs >> 16) & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+    low = _clamped_relu2_fp16(low, CLAMP).to(tl.float16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+    high = _clamped_relu2_fp16(high, CLAMP).to(tl.float16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+    return low | (high << 16)
+
+
+@triton.jit
+def _mxfp4_gemv_kernel(
+    x_ptr, w_ptr, s_ptr, ids_ptr, tw_ptr, y_ptr, N, K,
+    stride_xm, stride_we, stride_wn, stride_se, stride_sn, stride_ym,
+    TOP_K: tl.constexpr, MUL_WEIGHT: tl.constexpr, ACTIVATE: tl.constexpr, CLAMP: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE: tl.constexpr, SHIFT: tl.constexpr,
+):
+    pair = tl.program_id(0)
+    n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n < N
+    expert = tl.load(ids_ptr + pair).to(tl.int64)
+    row = pair // TOP_K
+    GROUPS: tl.constexpr = BLOCK_K // GROUP_SIZE
+    HALF: tl.constexpr = GROUP_SIZE // 2
+    byte = tl.arange(0, BLOCK_K // 2)
+    groups = tl.arange(0, GROUPS)
+    x_pairs = (x_ptr + row * stride_xm).to(tl.pointer_type(tl.int32))
+    w_rows = w_ptr + expert * stride_we + n.to(tl.int64)[:, None] * stride_wn
+    s_rows = s_ptr + expert * stride_se + n.to(tl.int64)[:, None] * stride_sn
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        kb = k0 // 2 + byte
+        packed = tl.load(w_rows + kb[None, :], mask=n_mask[:, None], other=0).to(tl.int32)
+        xp = tl.load(x_pairs + kb)
+        if ACTIVATE:
+            xp = _activated_pairs(xp, CLAMP)
+        d = _dot2(
+            _e2m1_byte_as_fp16_pair(packed),
+            tl.broadcast_to(xp[None, :], (BLOCK_N, BLOCK_K // 2)),
+            tl.zeros((BLOCK_N, BLOCK_K // 2), dtype=tl.float32),
+        )
+        dot = tl.sum(tl.reshape(d, (BLOCK_N, GROUPS, HALF)), axis=2)
+        exponent = tl.load(s_rows + (k0 // GROUP_SIZE + groups)[None, :], mask=n_mask[:, None], other=127)
+        scale = tl.exp2((exponent.to(tl.int32) - 127).to(tl.float32)) * SHIFT
+        acc += tl.sum(dot * scale, axis=1)
+    if MUL_WEIGHT:
+        acc *= tl.load(tw_ptr + pair).to(tl.float32)
+    tl.store(y_ptr + pair * stride_ym + n, acc.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+
+def _mxfp4_gemv(x, weight, scales, ids, out, top_k, topk_weights=None, clamp=None):
+    pairs = ids.numel()
+    n, k = weight.shape[1], weight.shape[2] * 2
+    if k % DECODE_BLOCK_K or x.shape[1] != k or x.stride(1) != 1 or scales.stride(2) != 1:
+        raise ValueError(f"mxfp4 GEMV shapes: x {tuple(x.shape)}, weight {tuple(weight.shape)}")
+    _mxfp4_gemv_kernel[(pairs, triton.cdiv(n, DECODE_BLOCK_N))](
+        x, weight, scales, ids, topk_weights if topk_weights is not None else x, out, n, k,
+        x.stride(0), weight.stride(0), weight.stride(1), scales.stride(0), scales.stride(1), out.stride(0),
+        TOP_K=top_k, MUL_WEIGHT=topk_weights is not None, ACTIVATE=clamp is not None,
+        CLAMP=float(clamp or 1.0), BLOCK_N=DECODE_BLOCK_N, BLOCK_K=DECODE_BLOCK_K, GROUP_SIZE=GROUP,
+        SHIFT=2.0**E2M1_AS_FP16_EXPONENT_SHIFT, num_warps=1,
+    )
+
+
+def mxfp4_latent_experts_decode(x, topk_ids, topk_weights, w1, w1_scales, w2, w2_scales, clamp):
+    tokens, top_k = topk_ids.shape
+    ids = topk_ids.reshape(-1).contiguous()
+    hidden = torch.empty((ids.numel(), w1.shape[1]), dtype=torch.float16, device=x.device)
+    _mxfp4_gemv(x.to(torch.float16).contiguous(), w1, w1_scales, ids, hidden, top_k)
+    out = torch.empty((ids.numel(), w2.shape[1]), dtype=torch.float32, device=x.device)
+    _mxfp4_gemv(
+        hidden, w2, w2_scales, ids, out, 1,
+        topk_weights=topk_weights.reshape(-1).to(torch.float32).contiguous(), clamp=clamp,
+    )
+    return out.view(tokens, top_k, -1).sum(dim=1)
+
+
 def mxfp4_expert_matmul(
     a: torch.Tensor,
     weight: torch.Tensor,
@@ -179,6 +277,8 @@ def mxfp4_latent_experts(
     block_m: int = 16,
 ) -> torch.Tensor:
     tokens, top_k = topk_ids.shape
+    if topk_ids.numel() <= MAX_DECODE_PAIRS:
+        return mxfp4_latent_experts_decode(x, topk_ids, topk_weights, w1, w1_scales, w2, w2_scales, clamp)
     num_experts, intermediate, _ = w1.shape
     latent = w2.shape[1]
     sorted_ids, expert_ids, num_post_padded = moe_align_block_size(
