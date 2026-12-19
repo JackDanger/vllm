@@ -7,6 +7,7 @@ from transformers import PretrainedConfig, WhisperConfig
 from transformers import __version__ as TRANSFORMERS_VERSION
 
 from vllm.logger import init_logger
+from vllm.models.mistral_large5.layer_pattern import parse_hybrid_layer_pattern
 
 logger = init_logger(__name__)
 
@@ -17,6 +18,12 @@ def adapt_config_dict(
 ) -> PretrainedConfig:
     config_dict = _remap_general_mistral_args(config_dict)
     config_dict = _remap_mistral_sliding_window(config_dict)
+
+    if config_dict.get("hybrid_layer_pattern") and config_dict.get("gdp"):
+        config_dict = _remap_mistral_large5_args(config_dict)
+        for k, v in defaults.items():
+            config_dict.setdefault(k, v)
+        return PretrainedConfig.from_dict(config_dict)
 
     if bool(config_dict.get("quantization")):
         config_dict = _remap_mistral_quantization_args(config_dict)
@@ -325,4 +332,99 @@ def _remap_mistral_mla_args(config: dict) -> dict:
             "num_expert_groups_per_tok": 1,
         }
         config["moe"] = moe
+    return config
+
+
+def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+    config["dtype"] = "bfloat16"
+    config["max_position_embeddings"] = max(
+        config.get("max_position_embeddings") or 0,
+        config.get("max_seq_len") or 128_000,
+    )
+    for unused in ("quantization", "converted", "vision_encoder", "multimodal"):
+        config.pop(unused, None)
+
+    gdp = config.pop("gdp")
+    wide_residual = config.pop("residual")["wide_residual"]
+    moe = config.pop("moe")
+    for name, value, required in (
+        ("layer_naming_convention", config.pop("layer_naming_convention"), "megatron"),
+        ("ffn_type", config.pop("ffn_type"), "squared_relu"),
+        ("nope", config.get("nope"), "nope"),
+        ("moe.shortcut_moe_pos1", moe.pop("shortcut_moe_pos1"), True),
+        ("moe.expert_latent_rms_norm", moe.pop("expert_latent_rms_norm"), True),
+        ("moe.renorm_strategy", moe.get("renorm_strategy"), "NORMALIZED_SIGMOID"),
+        ("moe.use_load_balancing_bias", moe.get("use_load_balancing_bias"), True),
+        ("moe.router_bias_space", moe.get("router_bias_space"), "score"),
+        ("moe.num_shared_experts", moe.get("num_shared_experts"), 1),
+        ("moe.num_expert_groups", moe.get("num_expert_groups"), 1),
+        ("gdp.output_gate", gdp["output_gate"], "mamba2"),
+        ("gdp.decay.activation", (gdp.get("decay") or {}).get("activation"), "softplus"),
+        ("gdp.n_v_heads", gdp["n_v_heads"], gdp["n_qk_heads"]),
+        ("wide_residual.wide_embedding", wide_residual.get("wide_embedding"), False),
+        ("residual_discount", config.pop("residual_discount", None), None),
+    ):
+        if value != required:
+            raise ValueError(
+                f"MistralLarge5 expects {name}={required!r}, got {value!r}."
+            )
+
+    config["hidden_act"] = "clamped_relu2"
+    config["activation_tanh_clamp_scale"] = float(
+        config.pop("squared_relu_tanh_clamp_scale")
+    )
+    pattern = config["hybrid_layer_pattern"]
+    if len(pattern) != config["num_hidden_layers"]:
+        raise ValueError(
+            f"hybrid_layer_pattern has {len(pattern)} sublayers, "
+            f"but n_layers={config['num_hidden_layers']}."
+        )
+    layer_types, ffn_layer_types = parse_hybrid_layer_pattern(pattern)
+    config["num_hidden_layers"] = len(layer_types)
+    config["layer_types"] = layer_types
+    config["ffn_layer_types"] = ffn_layer_types
+
+    config["linear_num_key_heads"] = gdp["n_qk_heads"]
+    config["linear_num_value_heads"] = gdp["n_v_heads"]
+    config["linear_key_head_dim"] = gdp["qk_head_dim"]
+    config["linear_value_head_dim"] = gdp["v_head_dim"]
+    config["linear_conv_kernel_dim"] = gdp["conv_kernel_size"]
+    config["linear_num_householder"] = gdp["num_householder"]
+    config["linear_decay_lower_bound"] = (gdp.get("decay") or {}).get("lower_bound")
+
+    config["num_residual_streams"] = wide_residual["num_residuals"]
+    config["wide_residual_max_forget"] = float(wide_residual["retention"]["max_forget"])
+
+    config["n_routed_experts"] = moe["num_experts"]
+    config["num_experts_per_tok"] = moe["num_experts_per_tok"]
+    config["moe_intermediate_size"] = moe["expert_hidden_dim"]
+    config["moe_latent_size"] = moe["expert_latent_dim"]
+    config["n_shared_experts"] = moe["num_shared_experts"]
+    config["routed_scaling_factor"] = float(moe["routed_scale"])
+
+    dsa = config.pop("dsa")
+    config["index_topk"] = int(dsa["topk"])
+    config["index_n_heads"] = int(dsa["n_heads"])
+    config["index_head_dim"] = int(dsa["head_dim"])
+    config["indexer_norm_eps"] = float(dsa.get("norm_eps", 1e-6))
+    if dsa.get("rope_head_dim") or dsa.get("ssmax_scaling"):
+        raise ValueError(f"MistralLarge5 on gfx906 expects a NoPE indexer, got {dsa}")
+    sharing = dsa.get("sharing")
+    sublayer_sharing = sharing.split(",") if sharing else ["full"] * len(pattern)
+    if len(sublayer_sharing) != len(pattern):
+        raise ValueError(f"dsa.sharing has {len(sublayer_sharing)} entries for {pattern!r}")
+    attention_sharing = [
+        mode for mode, symbol in zip(sublayer_sharing, pattern) if symbol == "*"
+    ]
+    if any(mode != "full" for mode in attention_sharing):
+        raise ValueError(
+            "MistralLarge5 on gfx906 expects an indexer on every attention layer, "
+            f"got {attention_sharing}"
+        )
+
+    if config.pop("unemb_logits_in_fp32", False):
+        config["head_dtype"] = "float32"
+    config["mtp_config"] = config.pop("mtp", None)
+    config["model_type"] = "mistral_large5"
+    config["architectures"] = ["MistralLarge5ForCausalLM"]
     return config
