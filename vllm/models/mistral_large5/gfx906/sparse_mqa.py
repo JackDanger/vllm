@@ -481,6 +481,30 @@ def layer_norm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: f
     return F.layer_norm(x.float(), (x.shape[-1],), weight, bias, eps)
 
 
+def request_rows(cache: torch.Tensor, block_table: torch.Tensor, request: int, length: int) -> torch.Tensor:
+    blocks = block_table[request, : -(-length // cache.shape[1])].long()
+    return cache[blocks].reshape(-1, cache.shape[2])[:length]
+
+
+def dense_sparse_rows(
+    q: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    positions: torch.Tensor,
+    picks: torch.Tensor | None,
+    scale: float,
+    topk: int,
+) -> torch.Tensor:
+    allowed = torch.arange(keys.shape[0], device=keys.device)[None, :] <= positions[:, None]
+    if picks is not None:
+        chosen = torch.zeros_like(allowed)
+        chosen.scatter_(1, picks.long().clamp(max=keys.shape[0] - 1), True)
+        allowed = torch.where((positions + 1 > topk)[:, None], chosen & allowed, allowed)
+    scores = torch.einsum("thd,sd->ths", q.float() * scale, keys)
+    scores = scores.masked_fill(~allowed[:, None, :], float("-inf"))
+    return torch.einsum("ths,sd->thd", scores.softmax(dim=-1), values)
+
+
 def sparse_mqa_rows(
     q: torch.Tensor,
     keys: torch.Tensor,
@@ -587,19 +611,26 @@ class MistralSparseMQAAttention(nn.Module):
             self.attend_uniform(meta, index_meta, meta.token_request(), q, index_q, index_w, out, tokens)
             return
         starts = meta.query_start_loc_cpu
-        requests = meta.token_request()
         for request in range(meta.num_reqs):
             first, last = starts[request], starts[request + 1]
+            if first == last:
+                continue
             length = meta.seq_lens_cpu[request]
             context = length - (last - first)
-            chunk = max(PREFILL_BLOCK_T, SCORE_ELEMENTS // length // PREFILL_BLOCK_T * PREFILL_BLOCK_T)
+            rows = request_rows(self.mqa_cache.kv_cache, meta.block_table, request, length).float()
+            keys, values = rows[:, : self.head_dim], rows[:, self.head_dim : CACHE_ROW]
+            chunk = max(1, SCORE_ELEMENTS // (self.local_heads * length))
             for lo in range(first, last, chunk):
                 hi = min(last, lo + chunk)
-                scores = prefill_index_scores(
-                    index_q, index_w, self.index_cache.kv_cache, index_meta.block_table, meta.token_position,
-                    lo, hi - lo, request, context + lo - first, context + hi - first, self.topk,
-                )
-                self.attend_rows(meta, requests, q, out, scores, lo, hi - lo, 1)
+                picks = None
+                if context + hi - first > self.topk:
+                    scores = prefill_index_scores(
+                        index_q, index_w, self.index_cache.kv_cache, index_meta.block_table, meta.token_position,
+                        lo, hi - lo, request, context + lo - first, context + hi - first, self.topk,
+                    )
+                    picks, _ = select_keys(scores, meta.token_position, meta.slot_mapping, lo, self.topk)
+                positions = meta.token_position[lo:hi]
+                out[lo:hi] = dense_sparse_rows(q[lo:hi], keys, values, positions, picks, self.scale, self.topk)
 
     def attend_uniform(self, meta, index_meta, requests, q, index_q, index_w, out, tokens):
         scores = index_scores(

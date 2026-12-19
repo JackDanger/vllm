@@ -15,8 +15,10 @@ from vllm.models.mistral_large5.gfx906.mxfp4_moe import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 from vllm.models.mistral_large5.gfx906.sparse_mqa import (
     CACHE_ROW,
+    dense_sparse_rows,
     index_scores,
     prefill_index_scores,
+    request_rows,
     select_keys,
     sparse_attention,
     sparse_mqa_rows,
@@ -236,3 +238,34 @@ def test_prefill_index_scores_match_per_row_scores(context, queries):
     sparse = (token_position[rows] + 1 > topk)[:, None]
     mask = causal & sparse
     assert torch.allclose(per_row[mask], tiled[mask], rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("context,queries", [(0, 300), (2000, 300), (6000, 64)])
+def test_dense_prefill_rows_match_reference(context, queries):
+    torch.manual_seed(context + queries + 1)
+    topk, block_size, heads, length = 2048, 256, 4, context + queries
+    blocks = -(-length // block_size)
+    table = (torch.randperm(blocks + 2)[:blocks] + 1).int().view(1, -1).to(DEVICE)
+    kv_cache, index_cache = paged_cache(blocks + 3, block_size), paged_cache(blocks + 3, block_size)
+    positions = torch.arange(length, device=DEVICE)
+    slots = table[0, positions // block_size].long() * block_size + positions % block_size
+    kv = torch.randn(length, 512, device=DEVICE).to(torch.float16)
+    ik = torch.randn(length, 128, device=DEVICE).to(torch.float16)
+    write_rows(kv, ik, slots, kv_cache, index_cache)
+    q = torch.randn(queries, heads, 256, device=DEVICE).to(torch.float16)
+    iq = torch.randn(queries, 4, 128, device=DEVICE)
+    iw = torch.randn(queries, 4, device=DEVICE)
+    token_position = torch.arange(context, length, device=DEVICE)
+    slot_mapping = torch.zeros(queries, dtype=torch.int64, device=DEVICE)
+    rows = request_rows(kv_cache, table, 0, length).float()
+    assert torch.equal(rows[:, :512], kv.float())
+    picks = None
+    if length > topk:
+        scores = prefill_index_scores(iq, iw, index_cache, table, token_position, 0, queries, 0, context, length, topk)
+        picks, _ = select_keys(scores, token_position, slot_mapping, 0, topk)
+    out = dense_sparse_rows(q, rows[:, :256], rows[:, 256:512], token_position, picks, 1 / 16, topk)
+    expected = sparse_mqa_rows(
+        q, kv[:, :256].float(), kv[:, 256:].float(), token_position, 1 / 16, topk,
+        iq if length > topk else None, iw if length > topk else None, ik.float() if length > topk else None,
+    )
+    assert relative_error(out, expected) < 1e-5
