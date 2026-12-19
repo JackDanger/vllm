@@ -226,11 +226,12 @@ def test_prefill_index_scores_match_per_row_scores(context, queries):
     token_position = torch.arange(context, length, device=DEVICE)
     requests = torch.zeros(queries, dtype=torch.int32, device=DEVICE)
     slot_mapping = torch.zeros(queries, dtype=torch.int64, device=DEVICE)
-    rows = slice(100, queries)
-    per_row = index_scores(iq, iw, index_cache, table, requests, token_position, slot_mapping, 100, queries - 100,
-                           length, topk)
-    tiled = prefill_index_scores(iq, iw, index_cache, table, token_position, 100, queries - 100, 0,
-                                 context + 100, length, topk)
+    skip = queries // 4
+    rows = slice(skip, queries)
+    per_row = index_scores(iq, iw, index_cache, table, requests, token_position, slot_mapping, skip,
+                           queries - skip, length, topk)
+    tiled = prefill_index_scores(iq, iw, index_cache, table, token_position, skip, queries - skip, 0,
+                                 context + skip, length, topk)
     causal = torch.arange(length, device=DEVICE)[None, :] <= token_position[rows][:, None]
     sparse = (token_position[rows] + 1 > topk)[:, None]
     mask = causal & sparse

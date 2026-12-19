@@ -289,8 +289,8 @@ def _select_kernel(
     causal = tl.where(slot >= 0, tl.load(positions_ptr + row).to(tl.int64) + 1, 0)
     offsets = tl.arange(0, BLOCK)
     if causal <= TOPK:
-        for start in range(0, TOPK, BLOCK):
-            tl.store(picks_ptr + token * picks_stride + start + offsets, (start + offsets).to(tl.int32))
+        for fill in range(0, TOPK, BLOCK):
+            tl.store(picks_ptr + token * picks_stride + fill + offsets, (fill + offsets).to(tl.int32))
         tl.store(counts_ptr + token, causal.to(tl.int32))
     else:
         digits = tl.arange(0, 256)
@@ -298,7 +298,6 @@ def _select_kernel(
         prefix_mask = tl.zeros((), tl.uint32)
         need = tl.full((), TOPK, tl.int32)
         for byte in tl.static_range(4):
-            shift: tl.constexpr = 24 - 8 * byte
             histogram = tl.zeros((256,), tl.int32)
             for start in range(0, causal, BLOCK):
                 live = start + offsets < causal
@@ -306,12 +305,12 @@ def _select_kernel(
                     tl.load(scores_ptr + token * scores_stride + start + offsets, mask=live, other=0.0)
                 )
                 match = live & ((key & prefix_mask) == prefix)
-                histogram += tl.histogram(((key >> shift) & 255).to(tl.int32), 256, mask=match)
+                histogram += tl.histogram(((key >> (24 - 8 * byte)) & 255).to(tl.int32), 256, mask=match)
             at_or_above = tl.sum(histogram, axis=0) - tl.cumsum(histogram, axis=0) + histogram
             digit = tl.max(tl.where(at_or_above >= need, digits, -1), axis=0)
             need -= tl.sum(tl.where(digits > digit, histogram, 0), axis=0)
-            prefix = prefix | (digit.to(tl.uint32) << shift)
-            prefix_mask = prefix_mask | (tl.full((), 255, tl.uint32) << shift)
+            prefix = prefix | (digit.to(tl.uint32) << (24 - 8 * byte))
+            prefix_mask = prefix_mask | (tl.full((), 255, tl.uint32) << (24 - 8 * byte))
         written = tl.zeros((), tl.int32)
         ties = tl.zeros((), tl.int32)
         for start in range(0, causal, BLOCK):
@@ -502,7 +501,7 @@ def sparse_mqa_rows(
         index_scores = torch.einsum("thd,sd->ths", index_q, index_keys).relu()
         index_scores = torch.einsum("ths,th->ts", index_scores, index_w)
         index_scores = index_scores.masked_fill(~causal, float("-inf"))
-        chosen = index_scores.topk(topk, dim=-1).indices
+        chosen = index_scores.sort(dim=-1, descending=True, stable=True).indices[:, :topk]
         selected = torch.zeros_like(causal)
         selected.scatter_(1, chosen, True)
         sparse_rows = (positions + 1 > topk)[:, None]
