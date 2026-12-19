@@ -54,8 +54,10 @@ def _trap(x):
 @triton.jit
 def _word_sums(parts, axis: tl.constexpr, IS_FP32: tl.constexpr):
     if IS_FP32:
-        return tl.sum(parts.to(tl.int32, bitcast=True).to(tl.int64), axis=axis)
-    return tl.sum(parts.to(tl.int16, bitcast=True).to(tl.int32), axis=axis).to(tl.int64)
+        total = tl.sum(parts.to(tl.int32, bitcast=True).to(tl.int64), axis=axis)
+    else:
+        total = tl.sum(parts.to(tl.int16, bitcast=True).to(tl.int32), axis=axis).to(tl.int64)
+    return total
 
 
 @triton.jit
@@ -170,7 +172,8 @@ class HostAllReduce:
         self.world_size = dist.get_world_size(group)
         data_bytes = 2 * self.world_size * MAX_ELEMS * 2
         flag_bytes = self.world_size * MAX_BLOCKS * FLAG_STRIDE * 8
-        size = data_bytes + flag_bytes
+        lane_bytes = data_bytes + flag_bytes
+        size = 2 * lane_bytes
         names = [f"vllm-gfx906-host-ar-{uuid.uuid4().hex}" if self.rank == 0 else None]
         dist.broadcast_object_list(names, src=dist.get_global_rank(group, 0), group=group)
         path = f"/dev/shm/{names[0]}"
@@ -188,10 +191,14 @@ class HostAllReduce:
         _lock_in_ram(host_address, size)
         with torch.cuda.device(device):
             device_address = _map_into_device(host_address, size)
-            self.epochs = torch.zeros(MAX_BLOCKS, dtype=torch.int64, device=device)
-        self._data = _DevicePointer(device_address, torch.float16)
-        self._data32 = _DevicePointer(device_address, torch.float32)
-        self._flags = _DevicePointer(device_address + data_bytes, torch.int64)
+            self._lanes = {
+                dtype: (
+                    _DevicePointer(device_address + lane * lane_bytes, dtype),
+                    _DevicePointer(device_address + lane * lane_bytes + data_bytes, torch.int64),
+                    torch.zeros(MAX_BLOCKS, dtype=torch.int64, device=device),
+                )
+                for lane, dtype in enumerate((torch.float16, torch.float32))
+            }
         self.retries = _RETRIES.setdefault(device.index, torch.zeros(1, dtype=torch.int64, device=device))
 
     def should_use(self, inp: torch.Tensor) -> bool:
@@ -204,8 +211,9 @@ class HostAllReduce:
         out = torch.empty_like(inp)
         n = inp.numel()
         is_fp32 = inp.dtype == torch.float32
+        data, flags, epochs = self._lanes[inp.dtype]
         _host_all_reduce_kernel[(triton.cdiv(n, BLOCK),)](
-            inp, out, self._data32 if is_fp32 else self._data, self._flags, self.epochs, self.retries, n,
+            inp, out, data, flags, epochs, self.retries, n,
             self.rank, WORLD=self.world_size, WORLD_POW2=triton.next_power_of_2(self.world_size),
             MAX_ELEMS=MAX_ELEMS // 2 if is_fp32 else MAX_ELEMS, MAX_BLOCKS=MAX_BLOCKS, FLAG_STRIDE=FLAG_STRIDE,
             BLOCK=BLOCK, SPIN_LIMIT=SPIN_LIMIT, RETRY_LIMIT=RETRY_LIMIT, IS_FP32=is_fp32, num_warps=1,

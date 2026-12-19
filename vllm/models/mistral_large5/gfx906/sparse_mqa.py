@@ -553,7 +553,7 @@ class MistralSparseMQAAttention(nn.Module):
         )
         self.index_k_norm_weight = nn.Parameter(torch.empty(self.index_dim, **f32), requires_grad=False)
         self.index_k_norm_bias = nn.Parameter(torch.empty(self.index_dim, **f32), requires_grad=False)
-        self.kv_cache = NanoCache(f"{prefix}.kv_cache", vllm_config.cache_config)
+        self.mqa_cache = NanoCache(f"{prefix}.kv_cache", vllm_config.cache_config)
         self.index_cache = NanoCache(f"{prefix}.index_cache", vllm_config.cache_config)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -572,7 +572,7 @@ class MistralSparseMQAAttention(nn.Module):
             hidden_states.shape[0], self.local_heads, self.head_dim,
             dtype=torch.float32, device=hidden_states.device,
         )
-        meta = self.kv_cache.metadata()
+        meta = self.mqa_cache.metadata()
         if meta is not None:
             self.attend(meta, q, kv, index_q, index_k, index_w, out)
         return out.flatten(1)
@@ -580,7 +580,7 @@ class MistralSparseMQAAttention(nn.Module):
     def attend(self, meta, q, kv, index_q, index_k, index_w, out) -> None:
         tokens = meta.num_actual_tokens
         index_meta = self.index_cache.metadata()
-        write_rows(kv[:tokens], index_k[:tokens], meta.slot_mapping, self.kv_cache.kv_cache, self.index_cache.kv_cache)
+        write_rows(kv[:tokens], index_k[:tokens], meta.slot_mapping, self.mqa_cache.kv_cache, self.index_cache.kv_cache)
         q = q[:tokens].view(tokens, self.local_heads, self.head_dim)
         index_q = index_q[:tokens].contiguous()
         if meta.uniform_query_len is not None:
@@ -611,6 +611,6 @@ class MistralSparseMQAAttention(nn.Module):
     def attend_rows(self, meta, requests, q, out, scores, first, rows, splits):
         picks, counts = select_keys(scores, meta.token_position, meta.slot_mapping, first, self.topk)
         sparse_attention(
-            q, self.kv_cache.kv_cache, picks, counts, meta.block_table, requests, out, first, self.scale,
+            q, self.mqa_cache.kv_cache, picks, counts, meta.block_table, requests, out, first, self.scale,
             splits,
         )
