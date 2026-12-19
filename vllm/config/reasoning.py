@@ -101,14 +101,12 @@ class ReasoningConfig:
             # If we don't have valid strings to tokenize,
             # we can't initialize the token IDs.
             return
-        self._reasoning_start_token_ids = tokenizer.encode(
-            reasoning_start_str, add_special_tokens=False
+        self._reasoning_start_token_ids = _marker_token_ids(
+            tokenizer, reasoning_start_str
         )
-        self._reasoning_end_token_ids = tokenizer.encode(
-            reasoning_end_str, add_special_tokens=False
-        )
-        self._natural_reasoning_end_token_ids = tokenizer.encode(
-            natural_reasoning_end_str, add_special_tokens=False
+        self._reasoning_end_token_ids = _marker_token_ids(tokenizer, reasoning_end_str)
+        self._natural_reasoning_end_token_ids = _marker_token_ids(
+            tokenizer, natural_reasoning_end_str
         )
 
         if (
@@ -123,3 +121,10 @@ class ReasoningConfig:
                 "Ensure the strings are valid tokens in the model's vocabulary."
             )
         self._enabled = True
+
+
+def _marker_token_ids(tokenizer, text: str) -> list[int]:
+    token_id = tokenizer.get_vocab().get(text)
+    if token_id is not None:
+        return [token_id]
+    return tokenizer.encode(text, add_special_tokens=False)
