@@ -34,11 +34,9 @@ SELECT_BLOCK = 2048
 TILE_ROWS = 16
 TILE_KEYS = 64
 TILE_CHUNK_D = 64
-ATTENTION_BLOCK_N = 32
+ATTENTION_BLOCK_N = 16
 ATTENTION_CHUNK_D = 64
 DECODE_SPLITS = 8
-HEAD_TILE = 16
-ELEMENTWISE_BLOCK_N = 16
 
 
 @dataclass
@@ -323,20 +321,19 @@ def index_scores(
 def _sparse_attention_kernel(
     q_ptr, cache_ptr, picks_ptr, counts_ptr, block_table_ptr, requests_ptr, out_ptr, part_acc_ptr,
     part_ml_ptr, first_row, q_stride, picks_stride, block_table_stride, block_size, out_stride, scale,
-    HEADS: tl.constexpr, HEAD_TILE: tl.constexpr, DIM: tl.constexpr, ROW: tl.constexpr, BLOCK_N: tl.constexpr,
-    CHUNK_D: tl.constexpr, SPLITS: tl.constexpr, TOPK: tl.constexpr, DOT: tl.constexpr,
+    HEADS: tl.constexpr, DIM: tl.constexpr, ROW: tl.constexpr, BLOCK_N: tl.constexpr,
+    CHUNK_D: tl.constexpr, SPLITS: tl.constexpr, TOPK: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
     row = first_row + token
     request = tl.load(requests_ptr + row).to(tl.int64)
     count = tl.load(counts_ptr + token)
-    heads = tl.arange(0, HEAD_TILE)
-    head_mask = heads < HEADS
+    heads = tl.arange(0, HEADS)
     values = tl.arange(0, DIM)
-    m_i = tl.full((HEAD_TILE,), float("-inf"), tl.float32)
-    l_i = tl.zeros((HEAD_TILE,), tl.float32)
-    acc = tl.zeros((HEAD_TILE, DIM), tl.float32)
+    m_i = tl.full((HEADS,), float("-inf"), tl.float32)
+    l_i = tl.zeros((HEADS,), tl.float32)
+    acc = tl.zeros((HEADS, DIM), tl.float32)
     split_len: tl.constexpr = TOPK // SPLITS
     first = split * split_len
     last = tl.minimum(count, first + split_len)
@@ -348,38 +345,32 @@ def _sparse_attention_kernel(
             block_table_ptr + request * block_table_stride + position // block_size, mask=live, other=0
         ).to(tl.int64)
         key_row = cache_ptr + (block * block_size + position % block_size)[:, None] * ROW
-        scores = tl.zeros((HEAD_TILE, BLOCK_N), tl.float32)
+        scores = tl.zeros((HEADS, BLOCK_N), tl.float32)
         for chunk in tl.static_range(0, DIM, CHUNK_D):
             dims = chunk + tl.arange(0, CHUNK_D)
             q_chunk = tl.load(
-                q_ptr + row * q_stride + heads[:, None] * DIM + dims[None, :], mask=head_mask[:, None], other=0.0
+                q_ptr + row * q_stride + heads[:, None] * DIM + dims[None, :]
             ).to(tl.float32)
             k_chunk = tl.load(key_row + dims[None, :], mask=live[:, None], other=0.0).to(tl.float32)
-            if DOT:
-                scores += tl.dot(q_chunk, tl.trans(k_chunk), input_precision="ieee")
-            else:
-                scores += tl.sum(q_chunk[:, None, :] * k_chunk[None, :, :], axis=2)
+            scores += tl.sum(q_chunk[:, None, :] * k_chunk[None, :, :], axis=2)
         scores = tl.where(live[None, :], scores * scale, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
         p = tl.where(live[None, :], tl.exp(scores - m_new[:, None]), 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         v = tl.load(key_row + DIM + values[None, :], mask=live[:, None], other=0.0).to(tl.float32)
-        if DOT:
-            acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="ieee")
-        else:
-            acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v[None, :, :], axis=1)
+        acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v[None, :, :], axis=1)
         m_i = m_new
     if SPLITS == 1:
         out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
         tl.store(
-            out_ptr + row * out_stride + heads[:, None] * DIM + values[None, :], out, mask=head_mask[:, None]
+            out_ptr + row * out_stride + heads[:, None] * DIM + values[None, :], out
         )
     else:
         part = (token * SPLITS + split) * HEADS + heads
-        tl.store(part_acc_ptr + part[:, None] * DIM + values[None, :], acc, mask=head_mask[:, None])
-        tl.store(part_ml_ptr + part * 2, m_i, mask=head_mask)
-        tl.store(part_ml_ptr + part * 2 + 1, l_i, mask=head_mask)
+        tl.store(part_acc_ptr + part[:, None] * DIM + values[None, :], acc)
+        tl.store(part_ml_ptr + part * 2, m_i)
+        tl.store(part_ml_ptr + part * 2 + 1, l_i)
 
 
 @triton.jit(do_not_specialize=['first_row'])
@@ -413,15 +404,13 @@ def sparse_attention(
     first_row: int,
     scale: float,
     splits: int,
-    dot: bool = True,
 ) -> None:
     rows, topk = picks.shape
     heads, dim = q.shape[1:]
     if rows == 0:
         return
     assert q.stride(2) == 1 and q.stride(1) == dim and out.is_contiguous() and picks.stride(1) == 1
-    block_n = ATTENTION_BLOCK_N if dot else ELEMENTWISE_BLOCK_N
-    assert topk % (splits * block_n) == 0
+    assert topk % (splits * ATTENTION_BLOCK_N) == 0
     if splits > 1:
         part_acc = torch.empty((rows * splits * heads, dim), dtype=torch.float32, device=q.device)
         part_ml = torch.empty((rows * splits * heads, 2), dtype=torch.float32, device=q.device)
@@ -430,8 +419,8 @@ def sparse_attention(
     _sparse_attention_kernel[(rows, splits)](
         q, kv_cache, picks, counts, block_table, requests, out, part_acc, part_ml, first_row,
         q.stride(0), picks.stride(0), block_table.stride(0), kv_cache.shape[1], out.stride(0), scale,
-        HEADS=heads, HEAD_TILE=HEAD_TILE if dot else heads, DIM=dim, ROW=CACHE_ROW, BLOCK_N=block_n,
-        CHUNK_D=ATTENTION_CHUNK_D, SPLITS=splits, TOPK=topk, DOT=dot, num_warps=4,
+        HEADS=heads, DIM=dim, ROW=CACHE_ROW, BLOCK_N=ATTENTION_BLOCK_N,
+        CHUNK_D=ATTENTION_CHUNK_D, SPLITS=splits, TOPK=topk, num_warps=4,
     )
     if splits > 1:
         _combine_splits_kernel[(rows, heads)](

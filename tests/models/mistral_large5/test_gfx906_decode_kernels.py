@@ -116,10 +116,9 @@ def test_select_keys_ignores_padding_rows():
     assert counts.tolist() == [0, 2048]
 
 
-@pytest.mark.parametrize("dot", [True, False])
 @pytest.mark.parametrize("splits", [1, 8])
 @pytest.mark.parametrize("contexts,queries", [([0, 300], [40, 1]), ([2047, 5000, 3000], [1, 1, 1]), ([2000], [300])])
-def test_paged_sparse_mqa_matches_reference(contexts, queries, splits, dot):
+def test_paged_sparse_mqa_matches_reference(contexts, queries, splits):
     torch.manual_seed(sum(contexts) + sum(queries) + splits)
     topk, heads, block_size = 2048, 4, 256
     lengths = [c + q for c, q in zip(contexts, queries)]
@@ -149,7 +148,7 @@ def test_paged_sparse_mqa_matches_reference(contexts, queries, splits, dot):
     width = max(lengths)
     scores = index_scores(iq, iw, index_cache, table, requests, token_position, slot_mapping, 0, tokens, width, topk)
     picks, counts = select_keys(scores, token_position, slot_mapping, 0, topk)
-    sparse_attention(q, kv_cache, picks, counts, table, requests, out, 0, 1 / 16, splits, dot)
+    sparse_attention(q, kv_cache, picks, counts, table, requests, out, 0, 1 / 16, splits)
     first = 0
     for r, (c, n) in enumerate(zip(contexts, lengths)):
         rows = slice(first, first + queries[r])
