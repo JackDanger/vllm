@@ -334,7 +334,7 @@ def test_a_decode_row_in_a_mixed_step_convolves_like_a_uniform_decode_step():
     states = torch.randn(4, width - 1, dim, device=DEVICE).half().transpose(-1, -2)
     x = torch.randn(1 + prefill, dim, device=DEVICE).half()
     uniform_states = states.transpose(-1, -2).clone().transpose(-1, -2)
-    uniform = causal_conv1d_update(x[:1], uniform_states, weight, None, "silu",
+    uniform = causal_conv1d_update(x[:1].clone(), uniform_states, weight, None, "silu",
                                    conv_state_indices=torch.tensor([2], dtype=torch.int32, device=DEVICE))
     mixed_states = states.transpose(-1, -2).clone().transpose(-1, -2)
     mixed = causal_conv1d_fn(
