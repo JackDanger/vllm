@@ -5,6 +5,7 @@ import torch
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
+from vllm.models.mistral_large5.gfx906.invariant import ordered_sum
 from vllm.triton_utils import tl, triton
 
 GROUP = 32
@@ -204,7 +205,7 @@ def mxfp4_latent_experts_decode(x, topk_ids, topk_weights, w1, w1_scales, w2, w2
         hidden, w2, w2_scales, ids, out, 1,
         topk_weights=topk_weights.reshape(-1).to(torch.float32).contiguous(), clamp=clamp,
     )
-    return out.view(tokens, top_k, -1).sum(dim=1)
+    return ordered_sum(out.view(tokens, top_k, -1), 1)
 
 
 def mxfp4_expert_matmul(

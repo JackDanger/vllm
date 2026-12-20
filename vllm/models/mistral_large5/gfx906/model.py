@@ -4,14 +4,12 @@ import re
 from collections.abc import Iterable
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -27,19 +25,14 @@ from vllm.models.mistral_large5.gfx906.gdp import (
     MistralGDPAttention,
     gdp_state_shape,
 )
-from vllm.models.mistral_large5.gfx906.mxfp4_moe import mxfp4_latent_experts
+from vllm.models.mistral_large5.gfx906.invariant import all_reduce, ordered_sum, rms_norm, weighted_sum
+from vllm.models.mistral_large5.gfx906.mxfp4_moe import mxfp4_latent_experts_decode
 from vllm.models.mistral_large5.gfx906.sparse_mqa import MistralSparseMQAAttention
 from vllm.models.mistral_large5.layer_pattern import blocks_of_sublayers
 from vllm.sequence import IntermediateTensors
 
 OUTPUT_DOWNSCALE = 1.0 / 32.0
-HOST_ALL_REDUCE_FP16_ELEMENTS = 32 * 3072
 MXFP8_MAX = 448.0
-
-
-def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    x = x.float()
-    return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * weight
 
 
 def clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
@@ -47,8 +40,8 @@ def clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
 
 
 def row_parallel_fp32(layer: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
-    out, _ = layer((x.float() * OUTPUT_DOWNSCALE).to(layer.weight.dtype))
-    return out.float() / OUTPUT_DOWNSCALE
+    partial = layer.quant_method.apply(layer, (x.float() * OUTPUT_DOWNSCALE).to(layer.weight.dtype))
+    return all_reduce(partial).float() / OUTPUT_DOWNSCALE
 
 
 def mxfp8_grid(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -69,10 +62,6 @@ def bf16_param(*shape: int) -> nn.Parameter:
     return nn.Parameter(torch.empty(*shape, dtype=torch.bfloat16), requires_grad=False)
 
 
-def host_reducible(tokens: int, width: int) -> bool:
-    return tokens * width * 2 <= HOST_ALL_REDUCE_FP16_ELEMENTS
-
-
 class WideConnection(nn.Module):
     def __init__(self, streams: int, max_forget: float, writes: bool) -> None:
         super().__init__()
@@ -90,7 +79,7 @@ class WideConnection(nn.Module):
             self.retention = (1 - self.max_forget * torch.sigmoid(-self.retention_logit))[:, None]
 
     def read(self, streams: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("s,tsh->th", self.read_weight, streams)
+        return weighted_sum(self.read_weight, streams)
 
     def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
         return streams * self.retention + update.float()[:, None, :] * self.write_weight
@@ -142,8 +131,8 @@ class LatentMoE(nn.Module):
         scores = logits.sigmoid()
         topk_ids = (scores + self.router_biases).topk(self.top_k, dim=-1).indices
         weights = scores.gather(1, topk_ids)
-        weights = weights / weights.sum(dim=-1, keepdim=True) * self.routed_scale
-        return mxfp4_latent_experts(
+        weights = weights / ordered_sum(weights, 1)[:, None] * self.routed_scale
+        return mxfp4_latent_experts_decode(
             latent, topk_ids.to(torch.int32), weights, self.w1, self.w1_scale, self.w2, self.w2_scale,
             self.clamp,
         )
@@ -197,16 +186,10 @@ class Block(nn.Module):
         shortcut = rms_norm(self.shortcut_connection.read(streams), self.shortcut_norm, self.eps)
         routed = self.ffn.routed_partial(shortcut)
         o_proj = self.mixer.o_proj
-        if host_reducible(streams.shape[0], o_proj.output_size + routed.shape[1]):
-            partial = o_proj.quant_method.apply(
-                o_proj, (mixed.float() * OUTPUT_DOWNSCALE).to(o_proj.weight.dtype)
-            )
-            reduced = tensor_model_parallel_all_reduce(torch.cat([partial.float(), routed], dim=-1))
-            mixer_update, routed = reduced.split([o_proj.output_size, routed.shape[1]], dim=-1)
-            mixer_update = mixer_update / OUTPUT_DOWNSCALE
-        else:
-            mixer_update = row_parallel_fp32(o_proj, mixed)
-            routed = tensor_model_parallel_all_reduce(routed)
+        partial = o_proj.quant_method.apply(o_proj, (mixed.float() * OUTPUT_DOWNSCALE).to(o_proj.weight.dtype))
+        reduced = all_reduce(torch.cat([partial.float(), routed], dim=-1))
+        mixer_update, routed = reduced.split([o_proj.output_size, routed.shape[1]], dim=-1)
+        mixer_update = mixer_update / OUTPUT_DOWNSCALE
         streams = self.mixer_connection.write(streams, mixer_update)
         ffn_input = rms_norm(self.ffn_connection.read(streams), self.ffn_norm, self.eps)
         return self.ffn_connection.write(streams, self.ffn.update(routed, ffn_input.to(torch.float16)))

@@ -16,6 +16,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.mistral_large5.gfx906.bf16_gemv import bf16_linear
+from vllm.models.mistral_large5.gfx906.invariant import layer_norm
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -512,10 +513,6 @@ def gemm_index_scores(query: torch.Tensor, weights: torch.Tensor, keys: torch.Te
         products = torch.mm(query[block], keys.t()).relu_().view(INDEX_GEMM_ROWS, heads, -1)
         scores[rows_here] = torch.bmm(weights[rows_here], products).view(INDEX_GEMM_ROWS, -1)
     return scores[:rows]
-
-
-def layer_norm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float):
-    return F.layer_norm(x.float(), (x.shape[-1],), weight, bias, eps)
 
 
 def sparse_mqa_rows(

@@ -14,6 +14,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.mistral_large5.gfx906.bf16_gemv import bf16_linear
+from vllm.models.mistral_large5.gfx906.invariant import rms_norm
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -192,9 +193,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
 
     def gated_norm(self, core: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        x = core.float() * F.silu(gate.float()).view_as(core)
-        variance = x.square().mean(dim=-1, keepdim=True)
-        x = x * torch.rsqrt(variance + self.norm_eps)
+        x = rms_norm(core.float() * F.silu(gate.float()).view_as(core), None, self.norm_eps)
         return x.flatten(-2) * self.o_norm_weight
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

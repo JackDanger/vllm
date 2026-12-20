@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
-import torch.nn.functional as F
 
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.triton_utils import tl, triton
 
-MAX_GEMV_ROWS = 16
-UPCAST_MAX_WEIGHT = 1 << 24
-LAUNCH = {1: (4, 512, 2), 2: (4, 512, 2), 4: (4, 256, 2), 8: (8, 128, 2), 16: (8, 64, 2)}
+ROWS = 4
+BLOCK_N = 4
+BLOCK_K = 256
+NUM_WARPS = 2
 
 
 @triton.jit
@@ -18,7 +18,7 @@ def _bf16_gemv_kernel(
 ):
     cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_mask = cols < n
-    rows = tl.arange(0, ROWS)
+    rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
     row_mask = rows < m
     acc = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
     for start in range(0, k, BLOCK_K):
@@ -30,11 +30,13 @@ def _bf16_gemv_kernel(
         )
         w = (bits.to(tl.int32) << 16).to(tl.float32, bitcast=True)
         x = tl.load(
-            x_ptr + rows[:, None] * stride_x + ks[None, :], mask=row_mask[:, None] & k_mask[None, :], other=0.0
+            x_ptr + rows.to(tl.int64)[:, None] * stride_x + ks[None, :], mask=row_mask[:, None] & k_mask[None, :],
+            other=0.0,
         )
         acc += tl.sum(x[:, None, :] * w[None, :, :], axis=2)
     tl.store(
-        y_ptr + rows[:, None] * stride_y + cols[None, :], acc, mask=row_mask[:, None] & col_mask[None, :]
+        y_ptr + rows.to(tl.int64)[:, None] * stride_y + cols[None, :], acc,
+        mask=row_mask[:, None] & col_mask[None, :],
     )
 
 
@@ -44,18 +46,13 @@ def bf16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     n, k = weight.shape
     x2 = x.reshape(-1, k).float()
     m = x2.shape[0]
-    if m > MAX_GEMV_ROWS and weight.numel() <= UPCAST_MAX_WEIGHT:
-        return F.linear(x2, weight.float()).reshape(*x.shape[:-1], n)
     if x2.stride(1) != 1:
         x2 = x2.contiguous()
     y = torch.empty((m, n), dtype=torch.float32, device=x.device)
-    for first in range(0, m, MAX_GEMV_ROWS):
-        rows = min(MAX_GEMV_ROWS, m - first)
-        block_n, block_k, num_warps = LAUNCH[triton.next_power_of_2(rows)]
-        _bf16_gemv_kernel[(triton.cdiv(n, block_n),)](
-            x2[first:], weight.view(torch.int16), y[first:], rows, n, k, x2.stride(0), weight.stride(0),
-            y.stride(0), ROWS=triton.next_power_of_2(rows), BLOCK_N=block_n, BLOCK_K=block_k,
-            num_warps=num_warps,
+    if m:
+        _bf16_gemv_kernel[(triton.cdiv(n, BLOCK_N), triton.cdiv(m, ROWS))](
+            x2, weight.view(torch.int16), y, m, n, k, x2.stride(0), weight.stride(0), y.stride(0),
+            ROWS=ROWS, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, num_warps=NUM_WARPS,
         )
     return y.reshape(*x.shape[:-1], n)
 
