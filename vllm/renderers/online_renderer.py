@@ -140,7 +140,7 @@ class OnlineRenderer:
             # re-serialize the tool_calls field of the request
             _mt.maybe_serialize_tool_calls(request)  # type: ignore[arg-type]
             _mt.truncate_tool_call_ids(request)  # type: ignore[arg-type]
-            _mt.validate_request_params(request)
+            _mt.validate_request_params(request, tokenizer)
 
         # Check if tool parsing is unavailable (common condition)
         tool_parsing_unavailable = (

@@ -142,18 +142,27 @@ def _validate_apply_chat_template_args(
         )
 
 
-def validate_request_params(request: "ChatCompletionRequest"):
+def supported_reasoning_efforts(tokenizer: "MistralTokenizer | None") -> list[str]:
+    builder = getattr(tokenizer.tokenizer, "model_settings_builder", None) if tokenizer else None
+    if builder is None:
+        return [effort.value for effort in ReasoningEffort]
+    if builder.reasoning_effort is None:
+        return []
+    return [ReasoningEffort(effort).value for effort in builder.reasoning_effort.values]
+
+
+def validate_request_params(
+    request: "ChatCompletionRequest", tokenizer: "MistralTokenizer | None" = None
+):
     if request.chat_template is not None:
         raise ValueError("chat_template is not supported for Mistral tokenizers.")
     request.chat_template_kwargs = None
 
-    if request.reasoning_effort and request.reasoning_effort not in list(
-        ReasoningEffort
-    ):
+    supported = supported_reasoning_efforts(tokenizer)
+    if request.reasoning_effort and request.reasoning_effort not in supported:
         raise ValueError(
             f"reasoning_effort={request.reasoning_effort} is not supported by "
-            "Mistral models. Supported values are: "
-            f"{[e.value for e in ReasoningEffort]}."
+            f"this Mistral model. Supported values are: {supported}."
         )
 
 

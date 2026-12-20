@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+from types import SimpleNamespace
 from typing import Any
 
 import llguidance
@@ -9,11 +10,13 @@ import pytest
 from mistral_common.exceptions import InvalidMessageStructureException
 from mistral_common.guidance.grammar_factory import GrammarFactory
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, SpecialTokens
+from mistral_common.tokens.tokenizers.model_settings_builder import ModelSettingsBuilder
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers.mistral import (
     MistralTokenizer,
     _validate_apply_chat_template_args,
+    supported_reasoning_efforts,
     validate_request_params,
 )
 
@@ -2259,7 +2262,7 @@ def test_convert_ids_to_tokens_pre_args_tekken():
 
 
 # ---------------------------------------------------------------------------
-# validate_request_params – reasoning_effort validation (no tokenizer needed)
+# validate_request_params – reasoning_effort validation
 # ---------------------------------------------------------------------------
 
 
@@ -2293,14 +2296,31 @@ def test_validate_request_params_rejects_chat_template() -> None:
         validate_request_params(request)
 
 
-def test_validate_request_params_rejects_unsupported_effort() -> None:
-    request = ChatCompletionRequest(
-        model="test-model",
-        messages=[],
-        reasoning_effort="medium",
-    )
-    with pytest.raises(ValueError, match="reasoning_effort"):
-        validate_request_params(request)
+def _tokenizer_with_efforts(settings: dict[str, Any]) -> Any:
+    builder = ModelSettingsBuilder.model_validate(settings)
+    return SimpleNamespace(tokenizer=SimpleNamespace(model_settings_builder=builder))
+
+
+NANO_EFFORTS = {
+    "reasoning_effort": {"type": "enum", "accepts_none": True, "default": "high", "values": ["low", "high", "max"]}
+}
+
+
+@pytest.mark.parametrize("reasoning_effort", [None, "low", "high", "max"])
+def test_validate_request_params_accepts_the_models_efforts(reasoning_effort: str | None) -> None:
+    request = ChatCompletionRequest(model="test-model", messages=[], reasoning_effort=reasoning_effort)
+    assert validate_request_params(request, _tokenizer_with_efforts(NANO_EFFORTS)) is None
+
+
+@pytest.mark.parametrize("reasoning_effort", ["medium", "none", "xhigh"])
+def test_validate_request_params_rejects_unsupported_effort(reasoning_effort: str) -> None:
+    request = ChatCompletionRequest(model="test-model", messages=[], reasoning_effort=reasoning_effort)
+    with pytest.raises(ValueError, match=f"reasoning_effort={reasoning_effort} .*\\['low', 'high', 'max'\\]"):
+        validate_request_params(request, _tokenizer_with_efforts(NANO_EFFORTS))
+
+
+def test_a_model_without_reasoning_effort_supports_none() -> None:
+    assert supported_reasoning_efforts(_tokenizer_with_efforts({})) == []
 
 
 # ---------------------------------------------------------------------------
