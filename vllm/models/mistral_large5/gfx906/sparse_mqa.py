@@ -544,6 +544,13 @@ def sparse_mqa_rows(
     return torch.einsum("ths,sd->thd", scores.softmax(dim=-1), values)
 
 
+def leading_single_token_requests(starts: torch.Tensor, requests: int) -> int:
+    count = 0
+    while count < requests and starts[count + 1] - starts[count] == 1:
+        count += 1
+    return count
+
+
 class MistralSparseMQAAttention(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str) -> None:
         super().__init__()
@@ -637,7 +644,10 @@ class MistralSparseMQAAttention(nn.Module):
             return
         starts = meta.query_start_loc_cpu
         requests = meta.token_request()
-        for request in range(meta.num_reqs):
+        decodes = leading_single_token_requests(starts, meta.num_reqs)
+        if decodes:
+            self.attend_uniform(meta, index_meta, requests, q, index_q, index_w, out, decodes)
+        for request in range(decodes, meta.num_reqs):
             first, last = starts[request], starts[request + 1]
             if first == last:
                 continue

@@ -11,14 +11,14 @@ BLOCK_K = 256
 NUM_WARPS = 2
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["m"])
 def _bf16_gemv_kernel(
     x_ptr, w_ptr, y_ptr, m, n, k, stride_x, stride_w, stride_y,
     ROWS: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_mask = cols < n
-    rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     row_mask = rows < m
     acc = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
     for start in range(0, k, BLOCK_K):
@@ -50,7 +50,7 @@ def bf16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         x2 = x2.contiguous()
     y = torch.empty((m, n), dtype=torch.float32, device=x.device)
     if m:
-        _bf16_gemv_kernel[(triton.cdiv(n, BLOCK_N), triton.cdiv(m, ROWS))](
+        _bf16_gemv_kernel[(triton.cdiv(m, ROWS), triton.cdiv(n, BLOCK_N))](
             x2, weight.view(torch.int16), y, m, n, k, x2.stride(0), weight.stride(0), y.stride(0),
             ROWS=ROWS, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, num_warps=NUM_WARPS,
         )

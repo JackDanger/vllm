@@ -7,10 +7,10 @@ import time
 
 import torch
 
-from vllm.model_executor.layers.gfx906_invariant_gemm import LANES, ROW_BUCKETS, invariant_gemm_with
+from vllm.model_executor.layers.gfx906_invariant_gemm import K_LAYOUTS, LANES, ROW_BUCKETS, invariant_gemm_with
 from vllm.model_executor.layers.gfx906_skinny_gemm import MAX_ROWS, skinny_gemm
 
-K_LAYOUTS = [(4, 16, 1), (2, 32, 1), (1, 64, 1), (4, 8, 2), (2, 16, 2), (4, 4, 4), (1, 16, 4)]
+CANDIDATE_K_LAYOUTS = [(4, 16, 1), (2, 32, 1), (1, 64, 1), (4, 8, 2), (2, 16, 2), (4, 4, 4), (1, 16, 4)]
 DECODE_WEIGHT = {1: 8.0, 2: 2.0, 4: 8.0}
 PREFILL_BUCKET = 2048
 
@@ -53,7 +53,7 @@ def tune_shape(n: int, k: int, repeats: int) -> tuple[dict, list[str]]:
     weight = (torch.randn(n, k, device="cuda") * 0.02).half()
     x_all = torch.randn(PREFILL_BUCKET, k, device="cuda").half()
     best_layout, best_cost, report = None, float("inf"), []
-    for layout in K_LAYOUTS:
+    for layout in [K_LAYOUTS[(n, k)]] if (n, k) in K_LAYOUTS else CANDIDATE_K_LAYOUTS:
         tiles, cost = {}, 0.0
         for bucket in ROW_BUCKETS:
             x = x_all[:bucket]

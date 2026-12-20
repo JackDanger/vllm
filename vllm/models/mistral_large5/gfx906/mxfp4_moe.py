@@ -143,12 +143,15 @@ def _activated_pairs(pairs, CLAMP: tl.constexpr):
 
 @triton.jit
 def _mxfp4_gemv_kernel(
-    x_ptr, w_ptr, s_ptr, ids_ptr, tw_ptr, y_ptr, N, K,
+    x_ptr, w_ptr, s_ptr, ids_ptr, order_ptr, tw_ptr, y_ptr, N, K,
     stride_xm, stride_we, stride_wn, stride_se, stride_sn, stride_ym,
     TOP_K: tl.constexpr, MUL_WEIGHT: tl.constexpr, ACTIVATE: tl.constexpr, CLAMP: tl.constexpr,
     BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE: tl.constexpr, SHIFT: tl.constexpr,
+    BY_EXPERT: tl.constexpr,
 ):
     pair = tl.program_id(0)
+    if BY_EXPERT:
+        pair = tl.load(order_ptr + pair)
     n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     n_mask = n < N
     expert = tl.load(ids_ptr + pair).to(tl.int64)
@@ -186,12 +189,14 @@ def _mxfp4_gemv(x, weight, scales, ids, out, top_k, topk_weights=None, clamp=Non
     n, k = weight.shape[1], weight.shape[2] * 2
     if k % DECODE_BLOCK_K or x.shape[1] != k or x.stride(1) != 1 or scales.stride(2) != 1:
         raise ValueError(f"mxfp4 GEMV shapes: x {tuple(x.shape)}, weight {tuple(weight.shape)}")
+    by_expert = pairs > MAX_DECODE_PAIRS
+    order = torch.argsort(ids, stable=True).to(torch.int32) if by_expert else ids
     _mxfp4_gemv_kernel[(pairs, triton.cdiv(n, DECODE_BLOCK_N))](
-        x, weight, scales, ids, topk_weights if topk_weights is not None else x, out, n, k,
+        x, weight, scales, ids, order, topk_weights if topk_weights is not None else x, out, n, k,
         x.stride(0), weight.stride(0), weight.stride(1), scales.stride(0), scales.stride(1), out.stride(0),
         TOP_K=top_k, MUL_WEIGHT=topk_weights is not None, ACTIVATE=clamp is not None,
         CLAMP=float(clamp or 1.0), BLOCK_N=DECODE_BLOCK_N, BLOCK_K=DECODE_BLOCK_K, GROUP_SIZE=GROUP,
-        SHIFT=2.0**E2M1_AS_FP16_EXPONENT_SHIFT, num_warps=1,
+        SHIFT=2.0**E2M1_AS_FP16_EXPONENT_SHIFT, BY_EXPERT=by_expert, num_warps=1,
     )
 
 
@@ -205,7 +210,7 @@ def mxfp4_latent_experts_decode(x, topk_ids, topk_weights, w1, w1_scales, w2, w2
         hidden, w2, w2_scales, ids, out, 1,
         topk_weights=topk_weights.reshape(-1).to(torch.float32).contiguous(), clamp=clamp,
     )
-    return ordered_sum(out.view(tokens, top_k, -1), 1)
+    return ordered_sum(out.view(tokens, top_k, -1))
 
 
 def mxfp4_expert_matmul(

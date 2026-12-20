@@ -293,3 +293,58 @@ def test_gdp_prefill_state_is_bit_identical_when_split_at_a_cache_block(split):
     warm_out, warm_state = gdp_prefill(q[split:], k[split:], v[split:], g[split:], beta[split:], checkpoint)
     assert torch.equal(warm_state, cold_state)
     assert torch.equal(warm_out, cold_out[split:])
+
+
+@pytest.mark.parametrize("context", [300, 2047, 5000])
+def test_a_decode_row_in_a_mixed_step_attends_like_a_uniform_decode_step(context):
+    torch.manual_seed(context)
+    topk, heads, length = 2048, 4, context + 1
+    table, kv_cache, index_cache, kv, ik = paged_request(length)
+    q = torch.randn(1, heads, 256, device=DEVICE).to(torch.float16)
+    iq = torch.randn(1, 4, 128, device=DEVICE)
+    iw = torch.randn(1, 4, device=DEVICE)
+    position = torch.tensor([context], device=DEVICE)
+    request = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    slot = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    uniform = torch.zeros(1, heads, 256, device=DEVICE)
+    scores = index_scores(iq, iw, index_cache, table, request, position, slot, 0, 1, length, topk)
+    picks, counts = select_keys(scores, position, slot, 0, topk)
+    sparse_attention(q, kv_cache, picks, counts, table, request, uniform, 0, 1 / 16, 8)
+    mixed = torch.zeros(1, heads, 256, device=DEVICE)
+    if length <= topk:
+        causal_prefill_attention(q, kv_cache, table, 0, position, 1 / 16, mixed)
+    else:
+        scores = gemm_index_scores(iq, iw, request_index_keys(index_cache, table, 0, length, 128))
+        picks, counts = select_keys(scores, position, slot, 0, topk)
+        sparse_attention(q, kv_cache, picks, counts, table, request, mixed, 0, 1 / 16, 1)
+    expected = sparse_mqa_rows(
+        q, kv[:, :256].float(), kv[:, 256:].float(), position, 1 / 16, topk,
+        iq if length > topk else None, iw if length > topk else None, ik.float() if length > topk else None,
+    )
+    assert relative_error(uniform, expected) < 1e-5
+    assert relative_error(mixed, expected) < 1e-5
+
+
+def test_a_decode_row_in_a_mixed_step_convolves_like_a_uniform_decode_step():
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn, causal_conv1d_update
+
+    torch.manual_seed(6)
+    dim, width, prefill = 4608, 4, 300
+    weight = torch.randn(dim, width, device=DEVICE).half()
+    states = torch.randn(4, dim, width - 1, device=DEVICE).half()
+    x = torch.randn(1 + prefill, dim, device=DEVICE).half()
+    uniform_states = states.clone()
+    uniform = causal_conv1d_update(x[:1], uniform_states, weight, None, "silu",
+                                   conv_state_indices=torch.tensor([2], dtype=torch.int32, device=DEVICE))
+    mixed_states = states.clone()
+    mixed = causal_conv1d_fn(
+        x.t(), weight, None, conv_states=mixed_states,
+        query_start_loc=torch.tensor([0, 1, 1 + prefill], dtype=torch.int32, device=DEVICE),
+        cache_indices=torch.tensor([2, 3], dtype=torch.int32, device=DEVICE),
+        has_initial_state=torch.tensor([True, False], device=DEVICE), activation="silu",
+    ).t()
+    window = torch.cat([states[2].float(), x[0].float()[:, None]], dim=1)
+    expected = F.silu((window * weight.float()).sum(dim=1))
+    assert relative_error(uniform[0], expected) < 2e-3
+    assert relative_error(mixed[0], expected) < 2e-3
+    assert torch.equal(mixed_states[2], uniform_states[2])

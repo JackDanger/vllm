@@ -19,6 +19,14 @@ logger = init_logger(__name__)
 TILES_PATH = Path(__file__).with_name("gfx906_invariant_gemm_tiles.json")
 LANES = 64
 DEFAULT_K_LAYOUT = (4, 16, 1)
+K_LAYOUTS = {
+    (1024, 3072): (4, 4, 4),
+    (3072, 1024): (4, 4, 4),
+    (3072, 3072): (4, 4, 4),
+    (3072, 384): (4, 16, 1),
+    (4608, 3072): (4, 4, 4),
+    (512, 3072): (4, 8, 2),
+}
 ROW_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 2048)
 
 
@@ -28,7 +36,7 @@ def _dot2(a, b, c):
                                      dtype=gl.float32, is_pure=True, pack=1)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["M"])
 def _invariant_gemm_kernel(
     x_ptr, w_ptr, b_ptr, y_ptr, M, N, K2, stride_xm2, stride_wn2, stride_ym,
     HAS_BIAS: gl.constexpr, TN: gl.constexpr, TM: gl.constexpr, WN: gl.constexpr, WM: gl.constexpr,
@@ -79,12 +87,16 @@ def _invariant_gemm_kernel(
 def _tuned() -> dict[tuple[int, int], dict]:
     if not TILES_PATH.exists():
         return {}
-    return {tuple(int(v) for v in key.split("x")): entry for key, entry in json.loads(TILES_PATH.read_text()).items()}
+    tuned = {tuple(int(v) for v in key.split("x")): entry for key, entry in json.loads(TILES_PATH.read_text()).items()}
+    for shape, entry in tuned.items():
+        if tuple(entry["k_layout"]) != k_layout(*shape):
+            raise ValueError(f"{TILES_PATH.name} tiles {shape} for K layout {entry['k_layout']}, "
+                             f"but its summation order is pinned to {k_layout(*shape)}")
+    return tuned
 
 
 def k_layout(n: int, k: int) -> tuple[int, int, int]:
-    entry = _tuned().get((n, k))
-    return tuple(entry["k_layout"]) if entry else DEFAULT_K_LAYOUT
+    return K_LAYOUTS.get((n, k), DEFAULT_K_LAYOUT)
 
 
 def row_bucket(m: int) -> int:
@@ -146,3 +158,8 @@ def invariant_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | N
     if m:
         invariant_gemm_with(x2, weight, bias, y, k_layout(n, k), tile(m, n, k))
     return y.reshape(*x.shape[:-1], n)
+
+
+def warm_invariant_gemm(weight: torch.Tensor) -> None:
+    for bucket in ROW_BUCKETS:
+        invariant_gemm(torch.zeros(bucket, weight.size(1), dtype=weight.dtype, device=weight.device), weight, None)

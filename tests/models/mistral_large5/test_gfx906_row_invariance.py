@@ -94,7 +94,7 @@ def test_ordered_and_weighted_sums_match_einsum():
     read = row_alone_and_among(lambda rows: weighted_sum(weights, rows), streams)
     assert_one_row(read)
     assert relative_error(read[0], torch.einsum("s,sh->h", weights, streams[ROW])) < 1e-6
-    assert relative_error(ordered_sum(streams, 1), streams.sum(1)) < 1e-6
+    assert relative_error(ordered_sum(streams), streams.sum(1)) < 1e-6
 
 
 def test_mxfp4_experts_row_is_bit_identical_at_1_256_and_2048_rows():
@@ -110,3 +110,4 @@ def test_mxfp4_experts_row_is_bit_identical_at_1_256_and_2048_rows():
                                            w1, w1_scale, w2, w2_scale, 16.0)
 
     assert_one_row([experts_of(ROW, ROW + 1)[0], experts_of(ROW - 13, ROW + 243)[13], experts_of(0, 2048)[ROW]])
+

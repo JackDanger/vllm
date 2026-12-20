@@ -25,7 +25,13 @@ from vllm.models.mistral_large5.gfx906.gdp import (
     MistralGDPAttention,
     gdp_state_shape,
 )
-from vllm.models.mistral_large5.gfx906.invariant import all_reduce, ordered_sum, rms_norm, weighted_sum
+from vllm.models.mistral_large5.gfx906.invariant import (
+    all_reduce,
+    ordered_sum,
+    rms_norm,
+    use_invariant_linears,
+    weighted_sum,
+)
 from vllm.models.mistral_large5.gfx906.mxfp4_moe import mxfp4_latent_experts_decode
 from vllm.models.mistral_large5.gfx906.sparse_mqa import MistralSparseMQAAttention
 from vllm.models.mistral_large5.layer_pattern import blocks_of_sublayers
@@ -129,9 +135,9 @@ class LatentMoE(nn.Module):
     def routed_partial(self, shortcut: torch.Tensor) -> torch.Tensor:
         logits, latent = bf16_linear(shortcut, self.gate_down).split([self.experts, self.latent], dim=-1)
         scores = logits.sigmoid()
-        topk_ids = (scores + self.router_biases).topk(self.top_k, dim=-1).indices
+        topk_ids = (scores + self.router_biases).topk(self.top_k, dim=-1).indices.sort(dim=-1).values
         weights = scores.gather(1, topk_ids)
-        weights = weights / ordered_sum(weights, 1)[:, None] * self.routed_scale
+        weights = weights / ordered_sum(weights)[:, None] * self.routed_scale
         return mxfp4_latent_experts_decode(
             latent, topk_ids.to(torch.int32), weights, self.w1, self.w1_scale, self.w2, self.w2_scale,
             self.clamp,
@@ -239,6 +245,7 @@ class MistralLarge5ForCausalLM(nn.Module, HasInnerState, IsHybrid):
             config.vocab_size, config.hidden_size, params_dtype=torch.bfloat16, prefix="lm_head"
         )
         self.lm_head.quant_method = Bf16HeadMethod()
+        use_invariant_linears(self)
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.blocks = blocks_of_sublayers(config.hybrid_layer_pattern)
 

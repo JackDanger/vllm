@@ -269,17 +269,15 @@ def rocm_unquantized_gemm_impl(
     )
 
     if on_gfx906():
-        from vllm.model_executor.layers.gfx906_invariant_gemm import (
-            invariant_gemm,
-            invariant_gemm_applies,
-        )
         from vllm.model_executor.layers.gfx906_skinny_gemm import (
             skinny_fp32_gemv,
             skinny_fp32_gemv_applies,
+            skinny_gemm,
+            skinny_gemm_applies,
         )
 
-        if invariant_gemm_applies(x, weight):
-            return invariant_gemm(x, weight, bias)
+        if skinny_gemm_applies(x, weight):
+            return skinny_gemm(x, weight, bias)
         if skinny_fp32_gemv_applies(x, weight, bias):
             return skinny_fp32_gemv(x, weight)
         return torch.nn.functional.linear(x, weight, bias)
