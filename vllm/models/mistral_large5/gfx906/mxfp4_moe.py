@@ -41,7 +41,7 @@ def _e2m1_to_f32(code):
     return tl.where((code & 0x8) != 0, -magnitude, magnitude)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['EM', 'num_valid_tokens'])
 def _mxfp4_moe_kernel(
     a_ptr,
     b_ptr,

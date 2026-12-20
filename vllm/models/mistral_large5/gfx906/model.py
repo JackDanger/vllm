@@ -321,6 +321,8 @@ class CheckpointLoader:
         for module in self.model.modules():
             if isinstance(module, WideConnection):
                 module.prepare()
+            if isinstance(module, MistralSparseMQAAttention):
+                module.warm_prefill_kernels()
         return self.loaded
 
     def put(self, name: str, value: torch.Tensor) -> None:

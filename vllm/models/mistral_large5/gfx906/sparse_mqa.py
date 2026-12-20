@@ -31,6 +31,7 @@ SCORE_ELEMENTS = 1 << 24
 SCORE_BLOCK = 256
 SELECT_BLOCK = 2048
 PREFILL_BLOCK_T = 32
+CACHE_BLOCK_WARM = 256
 PREFILL_BLOCK_S = 64
 ATTENTION_BLOCK_N = 32
 ATTENTION_CHUNK_D = 64
@@ -193,7 +194,7 @@ def write_rows(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['first_row', 'scores_stride'])
 def _index_scores_kernel(
     query_ptr, weights_ptr, cache_ptr, block_table_ptr, requests_ptr, positions_ptr, slots_ptr, scores_ptr,
     first_row, block_table_stride, block_size, scores_stride, topk,
@@ -223,7 +224,7 @@ def _index_scores_kernel(
         tl.store(scores_ptr + token * scores_stride + keys, total, mask=live)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['first_row', 'rows', 'request', 'scores_stride', 'first_position'])
 def _prefill_index_scores_kernel(
     query_ptr, weights_ptr, cache_ptr, block_table_ptr, positions_ptr, scores_ptr,
     first_row, rows, request, block_table_stride, block_size, scores_stride, first_position, topk,
@@ -278,7 +279,7 @@ def _ordered_key(scores):
     return (bits ^ ((bits >> 31) | -2147483648)).to(tl.uint32, bitcast=True)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['first_row', 'scores_stride'])
 def _select_kernel(
     scores_ptr, positions_ptr, slots_ptr, picks_ptr, counts_ptr, first_row, scores_stride, picks_stride,
     TOPK: tl.constexpr, BLOCK: tl.constexpr,
@@ -365,7 +366,7 @@ def index_scores(
     return scores
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['first_row'])
 def _sparse_attention_kernel(
     q_ptr, cache_ptr, picks_ptr, counts_ptr, block_table_ptr, requests_ptr, out_ptr, part_acc_ptr,
     part_ml_ptr, first_row, q_stride, picks_stride, block_table_stride, block_size, out_stride, scale,
@@ -422,7 +423,7 @@ def _sparse_attention_kernel(
         tl.store(part_ml_ptr + part * 2 + 1, l_i, mask=head_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['first_row'])
 def _combine_splits_kernel(
     part_acc_ptr, part_ml_ptr, out_ptr, first_row, out_stride,
     HEADS: tl.constexpr, DIM: tl.constexpr, SPLITS: tl.constexpr,
@@ -579,6 +580,18 @@ class MistralSparseMQAAttention(nn.Module):
         self.index_k_norm_bias = nn.Parameter(torch.empty(self.index_dim, **f32), requires_grad=False)
         self.mqa_cache = NanoCache(f"{prefix}.kv_cache", vllm_config.cache_config)
         self.index_cache = NanoCache(f"{prefix}.index_cache", vllm_config.cache_config)
+
+    def warm_prefill_kernels(self) -> None:
+        device = self.index_q_norm_weight.device
+        width, rows = self.topk + 1, PREFILL_BLOCK_T
+        blocks = -(-width // CACHE_BLOCK_WARM)
+        cache = torch.zeros(blocks, CACHE_BLOCK_WARM, CACHE_ROW, dtype=torch.float16, device=device)
+        table = torch.arange(blocks, dtype=torch.int32, device=device).view(1, -1)
+        positions = torch.arange(width - rows, width, device=device)
+        query = torch.zeros(rows, self.index_heads, self.index_dim, device=device)
+        weights = torch.zeros(rows, self.index_heads, device=device)
+        scores = prefill_index_scores(query, weights, cache, table, positions, 0, rows, 0, width - rows, width, self.topk)
+        select_keys(scores, positions, torch.zeros(rows, dtype=torch.int64, device=device), 0, self.topk)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q, _ = self.q_proj(hidden_states)
