@@ -73,6 +73,16 @@ def test_bf16_linear_row_is_bit_identical_at_1_256_and_2048_rows(shape):
     assert_one_row(outputs)
 
 
+def test_bf16_linear_row_is_bit_identical_for_every_decode_and_prefill_row_count():
+    torch.manual_seed(5)
+    weight = (torch.randn(512 + 768, 3072) * 0.02).to(torch.bfloat16).to(DEVICE)
+    x = torch.randn(40, 3072, device=DEVICE)
+    alone = bf16_linear(x[3:4], weight)[0]
+    for rows in (2, 4, 5, 16, 17, 33, 40):
+        assert torch.equal(bf16_linear(x[:rows], weight)[3], alone)
+    assert relative_error(alone, x[3] @ weight.float().t()) < 1e-5
+
+
 def test_norms_row_is_bit_identical_at_1_256_and_2048_rows():
     torch.manual_seed(3)
     x = torch.randn(2048, 3072, device=DEVICE) * 3
