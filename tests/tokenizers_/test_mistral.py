@@ -2273,6 +2273,26 @@ def test_validate_request_params_valid_effort(reasoning_effort: str | None) -> N
     assert validate_request_params(request) is None
 
 
+def test_validate_request_params_drops_chat_template_kwargs() -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "no_think"},
+    )
+    validate_request_params(request)
+    assert request.chat_template_kwargs is None
+
+
+def test_validate_request_params_rejects_chat_template() -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        chat_template="{{ messages }}",
+    )
+    with pytest.raises(ValueError, match="chat_template"):
+        validate_request_params(request)
+
+
 def test_validate_request_params_rejects_unsupported_effort() -> None:
     request = ChatCompletionRequest(
         model="test-model",

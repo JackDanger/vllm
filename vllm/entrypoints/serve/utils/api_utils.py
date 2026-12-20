@@ -166,6 +166,12 @@ def cli_env_setup():
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 
+def with_thinking_budget(max_tokens: int | None, thinking_budget: int | None) -> int | None:
+    if max_tokens is None or thinking_budget is None:
+        return max_tokens
+    return max_tokens + thinking_budget
+
+
 def get_max_tokens(
     max_model_len: int,
     max_tokens: int | None,

@@ -143,8 +143,9 @@ def _validate_apply_chat_template_args(
 
 
 def validate_request_params(request: "ChatCompletionRequest"):
-    if request.chat_template is not None or request.chat_template_kwargs is not None:
+    if request.chat_template is not None:
         raise ValueError("chat_template is not supported for Mistral tokenizers.")
+    request.chat_template_kwargs = None
 
     if request.reasoning_effort and request.reasoning_effort not in list(
         ReasoningEffort
