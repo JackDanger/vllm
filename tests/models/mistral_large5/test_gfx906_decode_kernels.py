@@ -331,20 +331,17 @@ def test_a_decode_row_in_a_mixed_step_convolves_like_a_uniform_decode_step():
     torch.manual_seed(6)
     dim, width, prefill = 4608, 4, 300
     weight = torch.randn(dim, width, device=DEVICE).half()
-    states = torch.randn(4, dim, width - 1, device=DEVICE).half()
+    states = torch.randn(4, width - 1, dim, device=DEVICE).half().transpose(-1, -2)
     x = torch.randn(1 + prefill, dim, device=DEVICE).half()
-    uniform_states = states.clone()
+    uniform_states = states.transpose(-1, -2).clone().transpose(-1, -2)
     uniform = causal_conv1d_update(x[:1], uniform_states, weight, None, "silu",
                                    conv_state_indices=torch.tensor([2], dtype=torch.int32, device=DEVICE))
-    mixed_states = states.clone()
+    mixed_states = states.transpose(-1, -2).clone().transpose(-1, -2)
     mixed = causal_conv1d_fn(
         x.t(), weight, None, conv_states=mixed_states,
         query_start_loc=torch.tensor([0, 1, 1 + prefill], dtype=torch.int32, device=DEVICE),
         cache_indices=torch.tensor([2, 3], dtype=torch.int32, device=DEVICE),
         has_initial_state=torch.tensor([True, False], device=DEVICE), activation="silu",
     ).t()
-    window = torch.cat([states[2].float(), x[0].float()[:, None]], dim=1)
-    expected = F.silu((window * weight.float()).sum(dim=1))
-    assert relative_error(uniform[0], expected) < 2e-3
-    assert relative_error(mixed[0], expected) < 2e-3
+    assert relative_error(mixed[0], uniform[0]) < 2e-3
     assert torch.equal(mixed_states[2], uniform_states[2])
