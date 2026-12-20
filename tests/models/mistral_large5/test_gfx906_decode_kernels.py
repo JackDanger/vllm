@@ -6,7 +6,8 @@ import torch
 import torch.nn.functional as F
 
 from vllm.models.mistral_large5.gfx906.bf16_gemv import bf16_linear
-from vllm.models.mistral_large5.gfx906.gdp import gdp_decode
+from vllm.models.mistral_large5.gfx906.gdp import expand_householder_updates, gdp_decode, last_update_rows
+from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
 from vllm.models.mistral_large5.gfx906.mxfp4_moe import (
     MAX_DECODE_PAIRS,
     mxfp4_expert_matmul,
@@ -266,3 +267,29 @@ def test_gemm_index_scores_do_not_depend_on_batch_rows_or_key_count():
     for lo, hi, length in [(17, 18, 9000), (100, 163, 5000), (5, 300, 2600), (250, 300, 8999)]:
         part = gemm_index_scores(iq[lo:hi], iw[lo:hi], keys[:length])
         assert torch.equal(part, whole[lo:hi, :length])
+
+
+def gdp_prefill(q, k, v, g, beta, state):
+    eq, ek, ev, eg, ebeta = expand_householder_updates(q, k, v, g, beta)
+    out, final = chunk_gated_delta_rule(
+        q=eq, k=ek, v=ev, g=eg, beta=ebeta, initial_state=state, output_final_state=True,
+        cu_seqlens=torch.tensor([0, eq.shape[1]], dtype=torch.int32, device=DEVICE), use_qk_l2norm_in_kernel=True,
+    )
+    return last_update_rows(out, k.shape[2]), final
+
+
+@pytest.mark.parametrize("split", [256, 2048, 2304])
+def test_gdp_prefill_state_is_bit_identical_when_split_at_a_cache_block(split):
+    torch.manual_seed(split)
+    tokens, heads, updates, dk, dv = 3000, 4, 3, 128, 64
+    q = torch.randn(tokens, heads, dk, device=DEVICE).half()
+    k = torch.randn(tokens, heads, updates, dk, device=DEVICE).half()
+    v = torch.randn(tokens, heads, updates, dv, device=DEVICE).half()
+    g = -torch.rand(tokens, heads, device=DEVICE) * 0.1
+    beta = torch.rand(tokens, heads, updates, device=DEVICE)
+    zero = torch.zeros(1, heads, dv, dk, device=DEVICE)
+    cold_out, cold_state = gdp_prefill(q, k, v, g, beta, zero)
+    _, checkpoint = gdp_prefill(q[:split], k[:split], v[:split], g[:split], beta[:split], zero)
+    warm_out, warm_state = gdp_prefill(q[split:], k[split:], v[split:], g[split:], beta[split:], checkpoint)
+    assert torch.equal(warm_state, cold_state)
+    assert torch.equal(warm_out, cold_out[split:])
