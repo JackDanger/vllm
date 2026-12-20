@@ -15,10 +15,10 @@ from vllm.models.mistral_large5.gfx906.mxfp4_moe import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 from vllm.models.mistral_large5.gfx906.sparse_mqa import (
     CACHE_ROW,
-    dense_sparse_rows,
+    causal_prefill_attention,
+    gemm_index_scores,
     index_scores,
-    prefill_index_scores,
-    request_rows,
+    request_index_keys,
     select_keys,
     sparse_attention,
     sparse_mqa_rows,
@@ -116,9 +116,10 @@ def test_select_keys_ignores_padding_rows():
     assert counts.tolist() == [0, 2048]
 
 
+@pytest.mark.parametrize("dot", [True, False])
 @pytest.mark.parametrize("splits", [1, 8])
 @pytest.mark.parametrize("contexts,queries", [([0, 300], [40, 1]), ([2047, 5000, 3000], [1, 1, 1]), ([2000], [300])])
-def test_paged_sparse_mqa_matches_reference(contexts, queries, splits):
+def test_paged_sparse_mqa_matches_reference(contexts, queries, splits, dot):
     torch.manual_seed(sum(contexts) + sum(queries) + splits)
     topk, heads, block_size = 2048, 4, 256
     lengths = [c + q for c, q in zip(contexts, queries)]
@@ -148,7 +149,7 @@ def test_paged_sparse_mqa_matches_reference(contexts, queries, splits):
     width = max(lengths)
     scores = index_scores(iq, iw, index_cache, table, requests, token_position, slot_mapping, 0, tokens, width, topk)
     picks, counts = select_keys(scores, token_position, slot_mapping, 0, topk)
-    sparse_attention(q, kv_cache, picks, counts, table, requests, out, 0, 1 / 16, splits)
+    sparse_attention(q, kv_cache, picks, counts, table, requests, out, 0, 1 / 16, splits, dot)
     first = 0
     for r, (c, n) in enumerate(zip(contexts, lengths)):
         rows = slice(first, first + queries[r])
@@ -213,37 +214,7 @@ def test_gdp_decode_matches_naive_householder_steps():
         assert relative_error(device_pool[slots[t]].cpu(), state) < 1e-5
 
 
-@pytest.mark.parametrize("context,queries", [(0, 3000), (5000, 77)])
-def test_prefill_index_scores_match_per_row_scores(context, queries):
-    torch.manual_seed(context + queries)
-    topk, block_size, length = 2048, 256, context + queries
-    blocks = -(-length // block_size)
-    table = (torch.randperm(blocks + 2)[:blocks] + 1).int().view(1, -1).to(DEVICE)
-    index_cache = paged_cache(blocks + 3, block_size)
-    positions = torch.arange(length, device=DEVICE)
-    slots = table[0, positions // block_size].long() * block_size + positions % block_size
-    index_cache.view(-1, CACHE_ROW)[slots, :128] = torch.randn(length, 128, device=DEVICE).to(torch.float16)
-    iq = torch.randn(queries, 4, 128, device=DEVICE)
-    iw = torch.randn(queries, 4, device=DEVICE)
-    token_position = torch.arange(context, length, device=DEVICE)
-    requests = torch.zeros(queries, dtype=torch.int32, device=DEVICE)
-    slot_mapping = torch.zeros(queries, dtype=torch.int64, device=DEVICE)
-    skip = queries // 4
-    rows = slice(skip, queries)
-    per_row = index_scores(iq, iw, index_cache, table, requests, token_position, slot_mapping, skip,
-                           queries - skip, length, topk)
-    tiled = prefill_index_scores(iq, iw, index_cache, table, token_position, skip, queries - skip, 0,
-                                 context + skip, length, topk)
-    causal = torch.arange(length, device=DEVICE)[None, :] <= token_position[rows][:, None]
-    sparse = (token_position[rows] + 1 > topk)[:, None]
-    mask = causal & sparse
-    assert torch.allclose(per_row[mask], tiled[mask], rtol=1e-5, atol=1e-4)
-
-
-@pytest.mark.parametrize("context,queries", [(0, 300), (2000, 300), (6000, 64)])
-def test_dense_prefill_rows_match_reference(context, queries):
-    torch.manual_seed(context + queries + 1)
-    topk, block_size, heads, length = 2048, 256, 4, context + queries
+def paged_request(length: int, block_size: int = 256):
     blocks = -(-length // block_size)
     table = (torch.randperm(blocks + 2)[:blocks] + 1).int().view(1, -1).to(DEVICE)
     kv_cache, index_cache = paged_cache(blocks + 3, block_size), paged_cache(blocks + 3, block_size)
@@ -252,20 +223,47 @@ def test_dense_prefill_rows_match_reference(context, queries):
     kv = torch.randn(length, 512, device=DEVICE).to(torch.float16)
     ik = torch.randn(length, 128, device=DEVICE).to(torch.float16)
     write_rows(kv, ik, slots, kv_cache, index_cache)
-    q = torch.randn(queries, heads, 256, device=DEVICE).to(torch.float16)
+    return table, kv_cache, index_cache, kv, ik
+
+
+@pytest.mark.parametrize("context,queries", [(2048, 300), (5000, 77), (9000, 1)])
+def test_gemm_index_scores_match_per_row_scores(context, queries):
+    torch.manual_seed(context + queries)
+    topk, length = 2048, context + queries
+    table, _, index_cache, _, ik = paged_request(length)
+    keys = request_index_keys(index_cache, table, 0, length, 128)
+    assert torch.equal(keys, ik.float())
     iq = torch.randn(queries, 4, 128, device=DEVICE)
     iw = torch.randn(queries, 4, device=DEVICE)
     token_position = torch.arange(context, length, device=DEVICE)
+    requests = torch.zeros(queries, dtype=torch.int32, device=DEVICE)
     slot_mapping = torch.zeros(queries, dtype=torch.int64, device=DEVICE)
-    rows = request_rows(kv_cache, table, 0, length).float()
-    assert torch.equal(rows[:, :512], kv.float())
-    picks = None
-    if length > topk:
-        scores = prefill_index_scores(iq, iw, index_cache, table, token_position, 0, queries, 0, context, length, topk)
-        picks, _ = select_keys(scores, token_position, slot_mapping, 0, topk)
-    out = dense_sparse_rows(q, rows[:, :256], rows[:, 256:512], token_position, picks, 1 / 16, topk)
-    expected = sparse_mqa_rows(
-        q, kv[:, :256].float(), kv[:, 256:].float(), token_position, 1 / 16, topk,
-        iq if length > topk else None, iw if length > topk else None, ik.float() if length > topk else None,
-    )
+    per_row = index_scores(iq, iw, index_cache, table, requests, token_position, slot_mapping, 0, queries, length, topk)
+    gemm = gemm_index_scores(iq, iw, keys)
+    causal = torch.arange(length, device=DEVICE)[None, :] <= token_position[:, None]
+    assert torch.allclose(per_row[causal], gemm[causal], rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("context,queries", [(0, 300), (1000, 1048), (2000, 1)])
+def test_causal_prefill_attention_matches_reference(context, queries):
+    torch.manual_seed(context + queries + 1)
+    length = context + queries
+    table, kv_cache, _, kv, _ = paged_request(length)
+    q = torch.randn(queries, 4, 256, device=DEVICE).to(torch.float16)
+    token_position = torch.arange(context, length, device=DEVICE)
+    out = torch.zeros(queries, 4, 256, device=DEVICE)
+    causal_prefill_attention(q, kv_cache, table, 0, token_position, 1 / 16, out)
+    expected = sparse_mqa_rows(q, kv[:, :256].float(), kv[:, 256:].float(), token_position, 1 / 16, 2048,
+                               None, None, None)
     assert relative_error(out, expected) < 1e-5
+
+
+def test_gemm_index_scores_do_not_depend_on_batch_rows_or_key_count():
+    torch.manual_seed(7)
+    keys = torch.randn(9000, 128, device=DEVICE)
+    iq = torch.randn(300, 4, 128, device=DEVICE)
+    iw = torch.randn(300, 4, device=DEVICE)
+    whole = gemm_index_scores(iq, iw, keys)
+    for lo, hi, length in [(17, 18, 9000), (100, 163, 5000), (5, 300, 2600), (250, 300, 8999)]:
+        part = gemm_index_scores(iq[lo:hi], iw[lo:hi], keys[:length])
+        assert torch.equal(part, whole[lo:hi, :length])

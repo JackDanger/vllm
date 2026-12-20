@@ -27,16 +27,18 @@ from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 
 CACHE_ROW = 512
 UNIFORM_MAX_QUERY_LEN = 8
-SCORE_ELEMENTS = 1 << 24
+SCORE_ELEMENTS = 1 << 25
+INDEX_GEMM_ROWS = 64
 SCORE_BLOCK = 256
 SELECT_BLOCK = 2048
-PREFILL_BLOCK_T = 32
-CACHE_BLOCK_WARM = 256
-PREFILL_BLOCK_S = 64
+TILE_ROWS = 16
+TILE_KEYS = 64
+TILE_CHUNK_D = 64
 ATTENTION_BLOCK_N = 32
 ATTENTION_CHUNK_D = 64
 DECODE_SPLITS = 8
 HEAD_TILE = 16
+ELEMENTWISE_BLOCK_N = 16
 
 
 @dataclass
@@ -224,55 +226,6 @@ def _index_scores_kernel(
         tl.store(scores_ptr + token * scores_stride + keys, total, mask=live)
 
 
-@triton.jit(do_not_specialize=['first_row', 'rows', 'request', 'scores_stride', 'first_position'])
-def _prefill_index_scores_kernel(
-    query_ptr, weights_ptr, cache_ptr, block_table_ptr, positions_ptr, scores_ptr,
-    first_row, rows, request, block_table_stride, block_size, scores_stride, first_position, topk,
-    HEADS: tl.constexpr, DIM: tl.constexpr, ROW: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_S: tl.constexpr,
-):
-    tile = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
-    keys = tl.program_id(1) * BLOCK_S + tl.arange(0, BLOCK_S)
-    inside = tile < rows
-    row = first_row + tile
-    causal = tl.load(positions_ptr + row, mask=inside, other=-1).to(tl.int64) + 1
-    last_causal = first_position + tl.minimum(rows, (tl.program_id(0) + 1) * BLOCK_T)
-    if (tl.program_id(1) * BLOCK_S < last_causal) & (last_causal > topk):
-        live_keys = keys < last_causal
-        blocks = tl.load(
-            block_table_ptr + request * block_table_stride + keys // block_size, mask=live_keys, other=0
-        ).to(tl.int64)
-        dims = tl.arange(0, DIM)
-        key_rows = tl.load(
-            cache_ptr + (blocks * block_size + keys % block_size)[:, None] * ROW + dims[None, :],
-            mask=live_keys[:, None], other=0.0,
-        ).to(tl.float32)
-        total = tl.zeros((BLOCK_T, BLOCK_S), tl.float32)
-        for head in tl.static_range(HEADS):
-            query = tl.load(
-                query_ptr + row[:, None] * HEADS * DIM + head * DIM + dims[None, :], mask=inside[:, None], other=0.0
-            )
-            weight = tl.load(weights_ptr + row * HEADS + head, mask=inside, other=0.0)
-            score = tl.dot(query, tl.trans(key_rows), input_precision="ieee")
-            total += tl.maximum(score, 0.0) * weight[:, None]
-        live = inside[:, None] & (keys[None, :] < causal[:, None])
-        tl.store(scores_ptr + tile[:, None] * scores_stride + keys[None, :], total, mask=live)
-
-
-def prefill_index_scores(
-    query, weights, index_cache, block_table, positions, first_row, rows, request, first_position, width, topk,
-):
-    scores = torch.empty((rows, width), dtype=torch.float32, device=query.device)
-    if rows == 0 or width <= topk:
-        return scores
-    _prefill_index_scores_kernel[(triton.cdiv(rows, PREFILL_BLOCK_T), triton.cdiv(width, PREFILL_BLOCK_S))](
-        query, weights, index_cache, block_table, positions, scores, first_row, rows, request,
-        block_table.stride(0), index_cache.shape[1], scores.stride(0), first_position, topk,
-        HEADS=query.shape[1], DIM=query.shape[2], ROW=CACHE_ROW, BLOCK_T=PREFILL_BLOCK_T,
-        BLOCK_S=PREFILL_BLOCK_S, num_warps=4,
-    )
-    return scores
-
-
 @triton.jit
 def _ordered_key(scores):
     bits = scores.to(tl.int32, bitcast=True)
@@ -371,7 +324,7 @@ def _sparse_attention_kernel(
     q_ptr, cache_ptr, picks_ptr, counts_ptr, block_table_ptr, requests_ptr, out_ptr, part_acc_ptr,
     part_ml_ptr, first_row, q_stride, picks_stride, block_table_stride, block_size, out_stride, scale,
     HEADS: tl.constexpr, HEAD_TILE: tl.constexpr, DIM: tl.constexpr, ROW: tl.constexpr, BLOCK_N: tl.constexpr,
-    CHUNK_D: tl.constexpr, SPLITS: tl.constexpr, TOPK: tl.constexpr,
+    CHUNK_D: tl.constexpr, SPLITS: tl.constexpr, TOPK: tl.constexpr, DOT: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
@@ -402,14 +355,20 @@ def _sparse_attention_kernel(
                 q_ptr + row * q_stride + heads[:, None] * DIM + dims[None, :], mask=head_mask[:, None], other=0.0
             ).to(tl.float32)
             k_chunk = tl.load(key_row + dims[None, :], mask=live[:, None], other=0.0).to(tl.float32)
-            scores += tl.dot(q_chunk, tl.trans(k_chunk), input_precision="ieee")
+            if DOT:
+                scores += tl.dot(q_chunk, tl.trans(k_chunk), input_precision="ieee")
+            else:
+                scores += tl.sum(q_chunk[:, None, :] * k_chunk[None, :, :], axis=2)
         scores = tl.where(live[None, :], scores * scale, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
         p = tl.where(live[None, :], tl.exp(scores - m_new[:, None]), 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         v = tl.load(key_row + DIM + values[None, :], mask=live[:, None], other=0.0).to(tl.float32)
-        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="ieee")
+        if DOT:
+            acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="ieee")
+        else:
+            acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v[None, :, :], axis=1)
         m_i = m_new
     if SPLITS == 1:
         out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
@@ -454,13 +413,15 @@ def sparse_attention(
     first_row: int,
     scale: float,
     splits: int,
+    dot: bool = True,
 ) -> None:
     rows, topk = picks.shape
     heads, dim = q.shape[1:]
     if rows == 0:
         return
     assert q.stride(2) == 1 and q.stride(1) == dim and out.is_contiguous() and picks.stride(1) == 1
-    assert topk % (splits * ATTENTION_BLOCK_N) == 0
+    block_n = ATTENTION_BLOCK_N if dot else ELEMENTWISE_BLOCK_N
+    assert topk % (splits * block_n) == 0
     if splits > 1:
         part_acc = torch.empty((rows * splits * heads, dim), dtype=torch.float32, device=q.device)
         part_ml = torch.empty((rows * splits * heads, 2), dtype=torch.float32, device=q.device)
@@ -469,8 +430,8 @@ def sparse_attention(
     _sparse_attention_kernel[(rows, splits)](
         q, kv_cache, picks, counts, block_table, requests, out, part_acc, part_ml, first_row,
         q.stride(0), picks.stride(0), block_table.stride(0), kv_cache.shape[1], out.stride(0), scale,
-        HEADS=heads, HEAD_TILE=HEAD_TILE, DIM=dim, ROW=CACHE_ROW, BLOCK_N=ATTENTION_BLOCK_N,
-        CHUNK_D=ATTENTION_CHUNK_D, SPLITS=splits, TOPK=topk, num_warps=4,
+        HEADS=heads, HEAD_TILE=HEAD_TILE if dot else heads, DIM=dim, ROW=CACHE_ROW, BLOCK_N=block_n,
+        CHUNK_D=ATTENTION_CHUNK_D, SPLITS=splits, TOPK=topk, DOT=dot, num_warps=4,
     )
     if splits > 1:
         _combine_splits_kernel[(rows, heads)](
@@ -478,32 +439,94 @@ def sparse_attention(
         )
 
 
+@triton.jit(do_not_specialize=["rows", "request", "q_stride", "out_stride"])
+def _causal_prefill_attention_kernel(
+    q_ptr, cache_ptr, block_table_ptr, positions_ptr, out_ptr,
+    rows, request, q_stride, out_stride, block_table_stride, block_size, scale,
+    HEADS: tl.constexpr, DIM: tl.constexpr, ROW: tl.constexpr, TILE_ROWS: tl.constexpr, TILE_KEYS: tl.constexpr,
+    CHUNK_D: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    lanes = tl.arange(0, TILE_ROWS * HEADS)
+    local = tile * TILE_ROWS + lanes // HEADS
+    head = lanes % HEADS
+    inside = local < rows
+    position = tl.load(positions_ptr + local, mask=inside, other=-1).to(tl.int64)
+    reach = tl.max(position, axis=0) + 1
+    offsets = tl.arange(0, TILE_KEYS)
+    values = tl.arange(0, DIM)
+    m_i = tl.full((TILE_ROWS * HEADS,), float("-inf"), tl.float32)
+    l_i = tl.zeros((TILE_ROWS * HEADS,), tl.float32)
+    acc = tl.zeros((TILE_ROWS * HEADS, DIM), tl.float32)
+    for start in range(0, reach, TILE_KEYS):
+        keys = start + offsets
+        live = keys < reach
+        page = tl.load(
+            block_table_ptr + request * block_table_stride + keys // block_size, mask=live, other=0
+        ).to(tl.int64)
+        key_row = cache_ptr + (page * block_size + keys % block_size) * ROW
+        allowed = inside[:, None] & live[None, :] & (keys[None, :] <= position[:, None])
+        scores = tl.zeros((TILE_ROWS * HEADS, TILE_KEYS), tl.float32)
+        for chunk in tl.static_range(0, DIM, CHUNK_D):
+            dims = chunk + tl.arange(0, CHUNK_D)
+            q_chunk = tl.load(
+                q_ptr + local[:, None] * q_stride + head[:, None] * DIM + dims[None, :], mask=inside[:, None], other=0.0
+            ).to(tl.float32)
+            k_chunk = tl.load(key_row[:, None] + dims[None, :], mask=live[:, None], other=0.0).to(tl.float32)
+            scores += tl.dot(q_chunk, tl.trans(k_chunk), input_precision="ieee")
+        scores = tl.where(allowed, scores * scale, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+        alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
+        p = tl.where(allowed, tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        v = tl.load(key_row[:, None] + DIM + values[None, :], mask=live[:, None], other=0.0).to(tl.float32)
+        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="ieee")
+        m_i = m_new
+    out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
+    tl.store(out_ptr + local[:, None] * out_stride + head[:, None] * DIM + values[None, :], out, mask=inside[:, None])
+
+
+def causal_prefill_attention(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    request: int,
+    positions: torch.Tensor,
+    scale: float,
+    out: torch.Tensor,
+) -> None:
+    rows, heads, dim = q.shape
+    if rows == 0:
+        return
+    assert q.stride(2) == 1 and q.stride(1) == dim and out.stride(2) == 1 and out.stride(1) == dim
+    _causal_prefill_attention_kernel[(triton.cdiv(rows, TILE_ROWS),)](
+        q, kv_cache, block_table, positions, out, rows, request, q.stride(0), out.stride(0),
+        block_table.stride(0), kv_cache.shape[1], scale,
+        HEADS=heads, DIM=dim, ROW=CACHE_ROW, TILE_ROWS=TILE_ROWS, TILE_KEYS=TILE_KEYS, CHUNK_D=TILE_CHUNK_D,
+        num_warps=8,
+    )
+
+
+def request_index_keys(index_cache: torch.Tensor, block_table: torch.Tensor, request: int, length: int, dim: int):
+    blocks = block_table[request, : -(-length // index_cache.shape[1])].long()
+    return index_cache[blocks].reshape(-1, index_cache.shape[2])[:length, :dim].float()
+
+
+def gemm_index_scores(query: torch.Tensor, weights: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
+    rows, heads, dim = query.shape
+    padded = triton.cdiv(rows, INDEX_GEMM_ROWS) * INDEX_GEMM_ROWS
+    query = F.pad(query.reshape(rows, heads * dim), (0, 0, 0, padded - rows)).view(-1, INDEX_GEMM_ROWS * heads, dim)
+    weights = F.pad(weights, (0, 0, 0, padded - rows)).view(padded, 1, heads)
+    scores = torch.empty((padded, keys.shape[0]), dtype=torch.float32, device=query.device)
+    for block in range(query.shape[0]):
+        rows_here = slice(block * INDEX_GEMM_ROWS, (block + 1) * INDEX_GEMM_ROWS)
+        products = torch.mm(query[block], keys.t()).relu_().view(INDEX_GEMM_ROWS, heads, -1)
+        scores[rows_here] = torch.bmm(weights[rows_here], products).view(INDEX_GEMM_ROWS, -1)
+    return scores[:rows]
+
+
 def layer_norm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float):
     return F.layer_norm(x.float(), (x.shape[-1],), weight, bias, eps)
-
-
-def request_rows(cache: torch.Tensor, block_table: torch.Tensor, request: int, length: int) -> torch.Tensor:
-    blocks = block_table[request, : -(-length // cache.shape[1])].long()
-    return cache[blocks].reshape(-1, cache.shape[2])[:length]
-
-
-def dense_sparse_rows(
-    q: torch.Tensor,
-    keys: torch.Tensor,
-    values: torch.Tensor,
-    positions: torch.Tensor,
-    picks: torch.Tensor | None,
-    scale: float,
-    topk: int,
-) -> torch.Tensor:
-    allowed = torch.arange(keys.shape[0], device=keys.device)[None, :] <= positions[:, None]
-    if picks is not None:
-        chosen = torch.zeros_like(allowed)
-        chosen.scatter_(1, picks.long().clamp(max=keys.shape[0] - 1), True)
-        allowed = torch.where((positions + 1 > topk)[:, None], chosen & allowed, allowed)
-    scores = torch.einsum("thd,sd->ths", q.float() * scale, keys)
-    scores = scores.masked_fill(~allowed[:, None, :], float("-inf"))
-    return torch.einsum("ths,sd->thd", scores.softmax(dim=-1), values)
 
 
 def sparse_mqa_rows(
@@ -583,15 +606,18 @@ class MistralSparseMQAAttention(nn.Module):
 
     def warm_prefill_kernels(self) -> None:
         device = self.index_q_norm_weight.device
-        width, rows = self.topk + 1, PREFILL_BLOCK_T
-        blocks = -(-width // CACHE_BLOCK_WARM)
-        cache = torch.zeros(blocks, CACHE_BLOCK_WARM, CACHE_ROW, dtype=torch.float16, device=device)
-        table = torch.arange(blocks, dtype=torch.int32, device=device).view(1, -1)
+        rows, width, block_size = TILE_ROWS, self.topk + TILE_ROWS, 256
         positions = torch.arange(width - rows, width, device=device)
-        query = torch.zeros(rows, self.index_heads, self.index_dim, device=device)
-        weights = torch.zeros(rows, self.index_heads, device=device)
-        scores = prefill_index_scores(query, weights, cache, table, positions, 0, rows, 0, width - rows, width, self.topk)
-        select_keys(scores, positions, torch.zeros(rows, dtype=torch.int64, device=device), 0, self.topk)
+        scores = torch.zeros(rows, width, dtype=torch.float32, device=device)
+        picks, counts = select_keys(scores, positions, torch.zeros(rows, dtype=torch.int64, device=device), 0, self.topk)
+        blocks = -(-width // block_size)
+        cache = torch.zeros(blocks, block_size, CACHE_ROW, dtype=torch.float16, device=device)
+        table = torch.arange(blocks, dtype=torch.int32, device=device).view(1, -1)
+        q = torch.zeros(rows, self.local_heads, self.head_dim, dtype=torch.float16, device=device)
+        out = torch.zeros(rows, self.local_heads, self.head_dim, dtype=torch.float32, device=device)
+        causal_prefill_attention(q, cache, table, 0, positions - width + rows, self.scale, out)
+        requests = torch.zeros(rows, dtype=torch.int32, device=device)
+        sparse_attention(q, cache, picks, counts, table, requests, out, 0, self.scale, 1)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q, _ = self.q_proj(hidden_states)
@@ -624,26 +650,27 @@ class MistralSparseMQAAttention(nn.Module):
             self.attend_uniform(meta, index_meta, meta.token_request(), q, index_q, index_w, out, tokens)
             return
         starts = meta.query_start_loc_cpu
+        requests = meta.token_request()
         for request in range(meta.num_reqs):
             first, last = starts[request], starts[request + 1]
             if first == last:
                 continue
             length = meta.seq_lens_cpu[request]
             context = length - (last - first)
-            rows = request_rows(self.mqa_cache.kv_cache, meta.block_table, request, length).float()
-            keys, values = rows[:, : self.head_dim], rows[:, self.head_dim : CACHE_ROW]
-            chunk = max(1, SCORE_ELEMENTS // (self.local_heads * length))
-            for lo in range(first, last, chunk):
+            dense_end = min(last, first + max(0, self.topk - context))
+            causal_prefill_attention(
+                q[first:dense_end], self.mqa_cache.kv_cache, meta.block_table, request,
+                meta.token_position[first:dense_end], self.scale, out[first:dense_end],
+            )
+            if dense_end == last:
+                continue
+            index_keys = request_index_keys(self.index_cache.kv_cache, index_meta.block_table, request, length,
+                                            self.index_dim)
+            chunk = max(1, SCORE_ELEMENTS // (self.index_heads * length))
+            for lo in range(dense_end, last, chunk):
                 hi = min(last, lo + chunk)
-                picks = None
-                if context + hi - first > self.topk:
-                    scores = prefill_index_scores(
-                        index_q, index_w, self.index_cache.kv_cache, index_meta.block_table, meta.token_position,
-                        lo, hi - lo, request, context + lo - first, context + hi - first, self.topk,
-                    )
-                    picks, _ = select_keys(scores, meta.token_position, meta.slot_mapping, lo, self.topk)
-                positions = meta.token_position[lo:hi]
-                out[lo:hi] = dense_sparse_rows(q[lo:hi], keys, values, positions, picks, self.scale, self.topk)
+                scores = gemm_index_scores(index_q[lo:hi], index_w[lo:hi], index_keys)
+                self.attend_rows(meta, requests, q, out, scores, lo, hi - lo, 1)
 
     def attend_uniform(self, meta, index_meta, requests, q, index_q, index_w, out, tokens):
         scores = index_scores(
