@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterable
+from typing import Any
+
 from vllm.config import VllmConfig
 from vllm.entrypoints.chat_utils import (
     ChatCompletionMessageParam,
@@ -19,6 +22,41 @@ from .params import ChatParams
 
 logger = init_logger(__name__)
 
+RESPONSES_TEXT_PART_TYPES = frozenset({"input_text", "output_text"})
+
+
+def _as_mistral_parts(parts: Iterable[Any]) -> list[Any]:
+    converted: list[Any] = []
+    previous_is_responses_text = False
+    for part in parts:
+        if hasattr(part, "model_dump"):
+            part = part.model_dump(exclude_none=True)
+        is_responses_text = (
+            isinstance(part, dict) and part.get("type") in RESPONSES_TEXT_PART_TYPES
+        )
+        if is_responses_text:
+            text = part.get("text") or ""
+            if previous_is_responses_text:
+                converted[-1]["text"] += "\n" + text
+            else:
+                converted.append({"type": "text", "text": text})
+        else:
+            converted.append(part)
+        previous_is_responses_text = is_responses_text
+    return converted
+
+
+def with_mistral_text_parts(messages: list[Any]) -> list[Any]:
+    """Turn Responses API text parts into the only text part mistral_common knows,
+    joining neighbours with a newline as vLLM's string content format does."""
+    converted = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, Iterable) and not isinstance(content, (str, dict)):
+            message = {**message, "content": _as_mistral_parts(content)}
+        converted.append(message)
+    return converted
+
 
 def safe_apply_chat_template(
     tokenizer: MistralTokenizer,
@@ -28,7 +66,9 @@ def safe_apply_chat_template(
     from mistral_common.exceptions import MistralCommonException
 
     try:
-        return tokenizer.apply_chat_template(messages, **kwargs)
+        return tokenizer.apply_chat_template(
+            with_mistral_text_parts(messages), **kwargs
+        )
     # mistral-common uses assert statements to stop processing of input
     # if input does not comply with the expected format.
     # We convert those assertion errors to ValueErrors so they can be

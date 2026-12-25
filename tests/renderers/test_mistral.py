@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import copy
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -9,9 +10,14 @@ from unittest.mock import Mock
 
 import pytest
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+from openai.types.responses import ResponseInputText
 
 from vllm.renderers import ChatParams
-from vllm.renderers.mistral import MistralRenderer, safe_apply_chat_template
+from vllm.renderers.mistral import (
+    MistralRenderer,
+    safe_apply_chat_template,
+    with_mistral_text_parts,
+)
 from vllm.tokenizers.mistral import MistralTokenizer
 
 MODEL_NAME = "mistralai/Mistral-7B-Instruct-v0.3"
@@ -139,3 +145,65 @@ def test_apply_mistral_chat_template_thinking_chunk():
     )
 
     assert string_tokens == expected_tokens
+
+
+def test_responses_text_parts_become_mistral_text_parts():
+    messages = [
+        {"role": "developer", "content": [{"type": "input_text", "text": "Be brief"}]},
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "One"},
+                {"type": "input_text", "text": "two"},
+            ],
+        },
+        {"role": "assistant", "content": [{"type": "output_text", "text": "Three"}]},
+        {
+            "role": "tool",
+            "tool_call_id": "lookup123",
+            "content": [ResponseInputText(type="input_text", text="settled")],
+        },
+    ]
+    before = copy.deepcopy(messages)
+
+    converted = with_mistral_text_parts(messages)
+
+    assert [m["content"] for m in converted] == [
+        [{"type": "text", "text": "Be brief"}],
+        [{"type": "text", "text": "One\ntwo"}],
+        [{"type": "text", "text": "Three"}],
+        [{"type": "text", "text": "settled"}],
+    ]
+    assert [m["role"] for m in converted] == [m["role"] for m in messages]
+    assert messages == before
+
+
+def test_other_content_reaches_mistral_unchanged():
+    messages = [
+        {"role": "user", "content": "plain"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "lookup123"}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:,"}},
+                {"type": "thinking", "thinking": "hm", "closed": True},
+            ],
+        },
+    ]
+
+    assert with_mistral_text_parts(messages) == messages
+
+
+def test_safe_apply_chat_template_converts_before_the_tokenizer():
+    tokenizer = Mock(spec=MistralTokenizer)
+    tokenizer.apply_chat_template.return_value = [1]
+
+    safe_apply_chat_template(
+        tokenizer,
+        [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+    )
+
+    sent = tokenizer.apply_chat_template.call_args.args[0]
+    assert sent == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
